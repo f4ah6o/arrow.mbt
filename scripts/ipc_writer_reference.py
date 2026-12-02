@@ -2,13 +2,14 @@
 """Validate independently generated MoonBit IPC against PyArrow, not our Reader."""
 
 import argparse
+from decimal import Decimal
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 
-from arrow_reference import PYARROW_VERSION
+from arrow_reference import PYARROW_VERSION, legacy_interval_column
 from conformance import MOONC_VERSION, TARGETS, checked, health_check, invoke, written_payload
 from ipc_schema import schema_tables, wire_schema
 from typed_array_reference import build_probe
@@ -96,12 +97,76 @@ def verify_framing(payload, file_format):
         raise ValueError("invalid or missing IPC end marker")
 
 
+def verify_fixed(payload, file_format):
+    specs = [
+        ("half", pa.float16(), "<H", 0x8000, 0x0001),
+        ("single", pa.float32(), "<I", 0x80000000, 0x3FC00000),
+        ("double", pa.float64(), "<Q", 0x8000000000000000, 0xBFF8000000000000),
+        ("decimal32", pa.decimal32(8, 2), None, Decimal("-123456.78"), Decimal("0.01")),
+        ("decimal64", pa.decimal64(18, -2), None, Decimal("-999999999999999999E+2"), Decimal("42E+2")),
+        ("decimal128", pa.decimal128(38, 3), None, Decimal("-123456789012345678901234567.890"), Decimal("0.999")),
+        ("decimal256", pa.decimal256(60, 1), None, Decimal("-12345678901234567890123456789012345678901234567.8"), Decimal("12.3")),
+        ("date32", pa.date32(), "ticks", -1, 1),
+        ("date64", pa.date64(), "ticks", -86400000, 86400000),
+        ("time_s", pa.time32("s"), "ticks", 0, 86399),
+        ("time_ms", pa.time32("ms"), "ticks", 1000, 86399999),
+        ("time_us", pa.time64("us"), "ticks", 1000000, 86399999999),
+        ("time_ns", pa.time64("ns"), "ticks", 1, 86399999999999),
+        ("zone", pa.timestamp("ns", tz="Asia/Tokyo"), "ticks", -9007199254740993, 9223372036854775807),
+        ("no_zone", pa.timestamp("ms"), "ticks", -1000, 1000),
+        ("duration", pa.duration("us"), "ticks", -9007199254740993, 1),
+        ("months", "month_interval", "=i", [-18], [820]),
+        ("days_millis", "day_time_interval", "=ii", [-3, 5], [8, -25]),
+        ("months_days_ns", pa.month_day_nano_interval(), "interval", [-3, 5, -9007199254740993], [8, -2, 1]),
+        ("fixed3", pa.binary(3), None, b"\x00\xffa", b"xyz"),
+        ("fixed0", pa.binary(0), None, b"", b""),
+    ]
+    with READERS[file_format](payload) as reader:
+        fields = list(reader.schema)
+        if len(fields) != len(specs):
+            raise ValueError("fixed writer schema field count differs")
+        for field, (name, dtype, _, _, _) in zip(fields, specs, strict=True):
+            actual_type = str(field.type) if isinstance(dtype, str) else field.type
+            if (field.name, actual_type, field.nullable) != (name, dtype, True):
+                raise ValueError(f"unexpected fixed writer field: {field}")
+        if file_format == "file":
+            batches = [reader.get_batch(i) for i in range(reader.num_record_batches)]
+        else:
+            batches = list(reader)
+        if [batch.num_rows for batch in batches] != [3, 0]:
+            raise ValueError("fixed writer changed the batch boundaries")
+        for batch in batches:
+            batch.validate(full=True)
+        batch = batches[0]
+        for i, (name, dtype, layout, first, last) in enumerate(specs):
+            if isinstance(dtype, str):
+                # The C++ reader supports old interval types that lack a Python array wrapper.
+                values = legacy_interval_column(batch, i, layout)
+            else:
+                column = batch.column(i)
+                if layout and layout.startswith("<"):
+                    width = struct.calcsize(layout)
+                    buffer = column.buffers()[1]
+                    values = [
+                        struct.unpack_from(layout, buffer, (column.offset + j) * width)[0]
+                        if scalar.is_valid else None for j, scalar in enumerate(column)
+                    ]
+                elif layout == "ticks":
+                    values = [scalar.value if scalar.is_valid else None for scalar in column]
+                elif layout == "interval":
+                    values = [list(scalar.as_py()) if scalar.is_valid else None for scalar in column]
+                else:
+                    values = column.to_pylist()
+            if values != [first, None, last]:
+                raise ValueError(f"fixed writer changed {name}: {values!r}")
+
+
 def verify(target):
     with TemporaryDirectory(prefix="arrow-ipc-writer-") as temp:
         command = build_probe(Path(temp), target, name="ipc")
         health_check(command)
         for file_format, prefix in [("stream", ""), ("file", "file-")]:
-            for name, validator in [("basic", verify_basic), ("empty", verify_empty)]:
+            for name, validator in [("basic", verify_basic), ("empty", verify_empty), ("fixed", verify_fixed)]:
                 response = invoke(command, "write", prefix + name)
                 if response["kind"] != "ok":
                     raise ValueError(f"{target}: could not build {prefix}{name} fixture: {response}")

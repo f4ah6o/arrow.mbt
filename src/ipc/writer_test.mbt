@@ -46,7 +46,7 @@ test "stream writer distinguishes zero columns from zero rows" {
 
 ///|
 test "stream writer rejects unsupported schemas and mismatched batches" {
-  let unsupported = @arrow.Schema::new([@arrow.Field::new("time", Date32)])
+  let unsupported = @arrow.Schema::new([@arrow.Field::new("view", Utf8View)])
   let failure = try {
     ignore(@ipc.write_stream(unsupported, []))
     false
@@ -106,4 +106,27 @@ test "file writer retains footer metadata and indexes zero-column batches" {
   assert_eq(reader.get_batch(2).num_rows, 2L)
   assert_eq(reader.get_batch(0).num_rows, 3L)
   assert_eq(reader.get_batch(1).num_rows, 0L)
+}
+
+///|
+test "file and stream writers reject values invalid for their fixed-width layout" {
+  let schema = @arrow.Schema::new([@arrow.Field::new("date", Date64)])
+  let bad = @arrow.ArrayData::new(Date64, 1L, buffers=[
+    @arrow.Buffer::new(b"\x01\x00\x00\x00\x00\x00\x00\x00").view(),
+  ])
+  let batch = @arrow.RecordBatch::new(schema, [bad])
+  for file in [false, true] {
+    let rejected = try {
+      if file {
+        ignore(@ipc.write_file(schema, [batch]))
+      } else {
+        ignore(@ipc.write_stream(schema, [batch]))
+      }
+      false
+    } catch {
+      Invalid(_) => true
+      _ => false
+    }
+    assert_true(rejected)
+  }
 }

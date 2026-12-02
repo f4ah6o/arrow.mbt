@@ -93,6 +93,25 @@ fn WriteBatch::variable(
 }
 
 ///|
+fn write_fixed_width(kind : @arrow.DataType) -> Int32 raise @arrow.ArrowError {
+  match kind {
+    Integer(kind) => write_integer_layout(kind).0
+    FloatingPoint(Half) => 2
+    FloatingPoint(Single) | Date32 | Time32(_) | Interval(YearMonth) => 4
+    FloatingPoint(Double)
+    | Date64
+    | Time64(_)
+    | Timestamp(_, _)
+    | Duration(_)
+    | Interval(DayTime) => 8
+    Interval(MonthDayNano) => 16
+    Decimal(width, _, _) => write_decimal_width(width)
+    FixedSizeBinary(width) => width
+    _ => raise @arrow.Unsupported("IPC writer type")
+  }
+}
+
+///|
 fn WriteBatch::column(
   self : WriteBatch,
   column : @arrow.ArrayData,
@@ -110,17 +129,16 @@ fn WriteBatch::column(
       let bits = @arrow.Bitmap::new(column.buffers[0], column.offset + length)
       ignore(self.bitmap(Some(bits), column.offset, length, false))
     }
-    Integer(kind) => {
-      let (width, _) = write_integer_layout(kind)
+    Binary | Utf8 => self.variable(column, 4)
+    LargeBinary | LargeUtf8 => self.variable(column, 8)
+    _ => {
+      let width = write_fixed_width(kind)
       let data = column.buffers[0].slice(
         (column.offset * width.to_int64()).to_int(),
         (length * width.to_int64()).to_int(),
       )
       self.body_buffer(data.as_bytes_view())
     }
-    Binary | Utf8 => self.variable(column, 4)
-    LargeBinary | LargeUtf8 => self.variable(column, 8)
-    _ => raise @arrow.Unsupported("IPC writer type")
   }
 }
 
@@ -245,7 +263,8 @@ fn new_ipc_output() -> WireBytes {
 
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
-/// Supports Null, Boolean, integer, Binary, Utf8 and their large variants.
+/// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
+/// excluding BinaryView and Utf8View.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
