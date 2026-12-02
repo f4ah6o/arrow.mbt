@@ -17,12 +17,119 @@ fn write_type_tag(kind : @arrow.DataType) -> Int64 raise @arrow.ArrowError {
   match kind {
     Null => 1L
     Integer(_) => 2L
+    FloatingPoint(_) => 3L
     Binary => 4L
     Utf8 => 5L
     Boolean => 6L
+    Decimal(_, _, _) => 7L
+    Date32 | Date64 => 8L
+    Time32(_) | Time64(_) => 9L
+    Timestamp(_, _) => 10L
+    Interval(_) => 11L
+    FixedSizeBinary(_) => 15L
+    Duration(_) => 18L
     LargeBinary => 19L
     LargeUtf8 => 20L
     _ => raise @arrow.Unsupported("IPC writer type")
+  }
+}
+
+///|
+fn write_time_unit(unit : @arrow.TimeUnit) -> Int64 {
+  match unit {
+    Second => 0L
+    Millisecond => 1L
+    Microsecond => 2L
+    Nanosecond => 3L
+  }
+}
+
+///|
+fn write_decimal_width(width : @arrow.DecimalWidth) -> Int32 {
+  match width {
+    Decimal32 => 4
+    Decimal64 => 8
+    Decimal128 => 16
+    Decimal256 => 32
+  }
+}
+
+///|
+fn WireBytes::write_type(
+  self : WireBytes,
+  kind : @arrow.DataType,
+) -> WriteTable raise @arrow.ArrowError {
+  match kind {
+    Integer(int_kind) => {
+      let (width, signed) = write_integer_layout(int_kind)
+      let table = self.table([4, 1])
+      self.put(table.slots[0], 4, (width * 8).to_int64())
+      self.put(table.slots[1], 1, if signed { 1L } else { 0L })
+      table
+    }
+    FloatingPoint(precision) => {
+      let table = self.table([2])
+      let code = match precision {
+        Half => 0L
+        Single => 1L
+        Double => 2L
+      }
+      self.put(table.slots[0], 2, code)
+      table
+    }
+    Decimal(width, precision, scale) => {
+      let table = self.table([4, 4, 4])
+      self.put(table.slots[0], 4, precision.to_int64())
+      self.put(table.slots[1], 4, scale.to_int64())
+      self.put(table.slots[2], 4, (8 * write_decimal_width(width)).to_int64())
+      table
+    }
+    Date32 | Date64 => {
+      let table = self.table([2])
+      self.put(table.slots[0], 2, if kind is Date32 { 0L } else { 1L })
+      table
+    }
+    Time32(unit) | Time64(unit) => {
+      let table = self.table([2, 4])
+      self.put(table.slots[0], 2, write_time_unit(unit))
+      self.put(table.slots[1], 4, if kind is Time32(_) { 32L } else { 64L })
+      table
+    }
+    Timestamp(unit, timezone) => {
+      // Arrow treats an empty timezone exactly like an absent one.
+      let timezone = match timezone {
+        Some("") => None
+        other => other
+      }
+      let table = self.table([2, if timezone is Some(_) { 4 } else { 0 }])
+      self.put(table.slots[0], 2, write_time_unit(unit))
+      if timezone is Some(zone) {
+        let string = self.string(@utf8.encode(zone[:]))
+        self.link(table.slots[1], string)
+      }
+      table
+    }
+    Interval(unit) => {
+      let table = self.table([2])
+      let code = match unit {
+        YearMonth => 0L
+        DayTime => 1L
+        MonthDayNano => 2L
+      }
+      self.put(table.slots[0], 2, code)
+      table
+    }
+    FixedSizeBinary(width) => {
+      let table = self.table([4])
+      self.put(table.slots[0], 4, width.to_int64())
+      table
+    }
+    Duration(unit) => {
+      let table = self.table([2])
+      self.put(table.slots[0], 2, write_time_unit(unit))
+      table
+    }
+    _ => self.table([])
   }
 }
 
@@ -87,16 +194,7 @@ fn WireBytes::write_schema(
     self.put(item.slots[2], 1, tag)
     let name = self.string(@utf8.encode(field.name[:]))
     self.link(item.slots[0], name)
-    let kind_table = match kind {
-      Integer(int_kind) => {
-        let (width, signed) = write_integer_layout(int_kind)
-        let info = self.table([4, 1])
-        self.put(info.slots[0], 4, (width * 8).to_int64())
-        self.put(info.slots[1], 1, if signed { 1L } else { 0L })
-        info
-      }
-      _ => self.table([])
-    }
+    let kind_table = self.write_type(kind)
     self.link(item.slots[3], kind_table.pos)
     if !field.metadata.is_empty() {
       let metadata = self.write_metadata(field.metadata, limits.max_fields)

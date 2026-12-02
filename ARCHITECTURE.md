@@ -212,5 +212,14 @@ File は次節の ARROW-006 で追加した。
 File 固有のフッターメタデータはスキーマと分けて指定できる。明示的な空の値は保持し、値の未設定は拒否する。
 PyArrow の File Reader で、空ファイルとゼロ行を含む複数バッチを確認し、バッチ番号を逆順に指定してスキーマと値を照合する。
 
-次は Writer の型対応を広げ、公式コーパスを Reader から Writer へ書き戻して検証する。
+固定幅型の対応は次節の ARROW-007 で広げた。
 辞書と圧縮は、この段階の File・Stream 共に未対応。
+
+## ARROW-007 の固定幅型 Writer
+
+Float16/32/64、Decimal32/64/128/256、Date、Time、Timestamp、Duration、Interval、FixedSizeBinary を同じ File・Stream Writer に追加した。
+固定幅値はビット列をそのまま書くため、符号付きゼロ、正確な整数時刻、Decimal の桁を浮動小数点に変換しない。
+書き出す前に各バッチの完全検証を行い、Timestamp では空のタイムゾーンを未設定として扱う。
+4 ターゲットの独立 PyArrow 検証は、スライスの値と型、Float のビット列、旧 Interval の C Data 上の値も確認する。
+
+次は公式コーパスの File / Stream 書き戻しを計測し、View、ネスト型、辞書、圧縮の未対応範囲を分けて扱う。
