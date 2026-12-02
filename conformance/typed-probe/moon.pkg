@@ -1,0 +1,8 @@
+import {
+  "f4ah6o/arrow",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+
+pkgtype(kind: "executable")

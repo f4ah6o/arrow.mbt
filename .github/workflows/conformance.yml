@@ -44,6 +44,8 @@ jobs:
       - name: Test the harness
         if: matrix.target == 'native'
         run: python -m unittest discover -s scripts
+      - name: Compare typed arrays with PyArrow
+        run: python scripts/typed_array_reference.py --target "${{ matrix.target }}"
       - name: Measure the corpus
         run: python scripts/conformance.py --target "${{ matrix.target }}" --output results
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

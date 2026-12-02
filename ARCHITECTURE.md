@@ -132,3 +132,22 @@ run が存在する場合は、空スライスの位置も最後の run end 以�
 明示的に `RunEndEncoded` を構築した場合は、Core は指定されたフィールド名を保持する。
 将来の IPC Writer は REE を出力する境界で標準名を検証する。
 Map などの他のネスト型には REE の命名規則を適用しない。 [Arrow の Run-End Encoded Layout](https://arrow.apache.org/docs/format/Columnar.html#run-end-encoded-layout)
+
+## ARROW-003 の型付きアクセス
+
+`PrimitiveArray`、`BinaryArray`、`StringArray`、`DecimalArray`、`TemporalArray` は `ArrayData` のビューを保持し、`get` で指定された値を読む。
+NULL は `None`、範囲外は `Invalid` として扱う。
+整数は `Int64` または `UInt64`、Decimal は固定幅の二の補数から復元した任意精度整数とスケールで返す。
+日時は型の単位とタイムゾーンを維持し、整数の ticks を返す。
+
+`NestedArray` は要素または子の `ArrayData` を共有スライスとして返す。
+辞書や REE では選択された子スライスの妥当性を値の型付きビューから取得できる。
+`RecordBatch` は列の順序、型、行数、トップレベルの妥当性を検証し、行スライスでは各列のバッファを共有する。
+
+`ArrayBuilder` はスカラーを一つずつ受け取り、データ、オフセット、妥当性のバッファを構築する。
+`finish` の出力は後続の追加操作から独立したスナップショットとなる。
+ネスト型は検証済みの子配列と物理バッファを `ArrayData::new` に渡して組み立てる。
+
+文字列は厳密に UTF-8 をデコードし、Decimal は非スケール整数を宣言精度と照合する。
+Date64 は日単位の整合性を、Time は時刻単位に応じた一日内の範囲を検証する。
+各値の取得時に検証し、全要素を確認する場合は型付きビューの `validate` を使う。

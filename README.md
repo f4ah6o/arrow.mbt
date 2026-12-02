@@ -7,8 +7,8 @@ P0 では公式 Arrow IPC コーパスを使い、MoonArrow の読み取りと�
 
 ## Core をテストする
 
-ARROW-002 の Core は共有バッファ、ビットマップ、スキーマ、列の物理レイアウトを提供する。
-単体テストと QuickCheck を 4 ターゲットで実行する。 [Core API の設計](ARCHITECTURE.md#arrow-002-の-core-api)
+Core は共有バッファ、スキーマ、型付き列アクセス、ArrayBuilder、RecordBatch を提供する。
+単体テストと QuickCheck を 4 ターゲットで実行する。 [Core API の設計](ARCHITECTURE.md#arrow-002-の-core-api) [型付きアクセス](ARCHITECTURE.md#arrow-003-の型付きアクセス)
 
 ```sh
 moon test --target all
@@ -24,10 +24,12 @@ python3 -m venv .conformance/venv
 . .conformance/venv/bin/activate
 python -m pip install -r conformance/requirements.txt
 python -m unittest discover -s scripts
+python scripts/typed_array_reference.py
 python scripts/conformance.py --check
 ```
 
-初回は固定リビジョンの Arrow 公式コーパスと MoonArrow を取得する。
+型付き配列の検証は、PyArrow のバッファを Core で読み取り、Builder の出力を PyArrow で検証する。
+IPC の参照ベースライン測定は、初回に固定リビジョンの Arrow 公式コーパスと MoonArrow を取得する。
 ランナーは入力の SHA-256 を照合し、4 ターゲットのケース別 JSON と Markdown を `.conformance/results/` に生成する。
 `--target wasm` のようにターゲットを指定すると、対応するケース別 JSON だけを生成する。
 `--check` は固定ベースラインとの一致を要求する。
