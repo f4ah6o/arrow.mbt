@@ -3,6 +3,8 @@ import {
   "f4ah6o/arrow/ipc",
   "moonbitlang/core/encoding/hex",
   "moonbitlang/core/env",
+  "moonbitlang/core/int64",
+  "moonbitlang/core/uint64",
 }
 
 pkgtype(kind: "executable")

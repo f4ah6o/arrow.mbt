@@ -19,6 +19,13 @@ moon test --target all
 `f4ah6o/arrow/ipc` の `read_stream` と `read_file` は IPC のバイト列からスキーマとバッチを返す。
 順次取得には `StreamReader`、バッチ番号での取得には `FileReader` を使える。 [製品 IPC の測定結果](IPC_READER_CONFORMANCE.md) [Reader の設計](ARCHITECTURE.md#arrow-004-の-ipc-reader)
 
+## IPC Stream を書き出す
+
+`f4ah6o/arrow/ipc` の `write_stream(schema, batches)` は、非圧縮の IPC V5 Stream をバイト列として返す。
+Null、Boolean、8〜64 bit の符号付き・符号なし整数、Binary、Utf8、LargeBinary、LargeUtf8 に対応する。
+メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
+File、圧縮、辞書、その他の型は、この段階の Writer の対象外。 [Writer の設計と次の段階](ARCHITECTURE.md#arrow-005-の-ipc-stream-writer)
+
 ## 互換性を再測定する
 
 MoonBit `1.0.0-rc1+3c0520448`、`moonrun`、Node.js `24.22.3`、Python 3.14、Git、Native ビルド用の C コンパイラを用意する。
@@ -32,6 +39,7 @@ python -m unittest discover -s scripts
 python scripts/typed_array_reference.py
 python scripts/conformance.py --check
 python scripts/ipc_reader_conformance.py --check
+python scripts/ipc_writer_reference.py
 ```
 
 型付き配列の検証は、PyArrow のバッファを Core で読み取り、Builder の出力を PyArrow で検証する。

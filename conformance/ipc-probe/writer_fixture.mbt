@@ -1,0 +1,154 @@
+///|
+fn writer_column(
+  kind : @arrow.DataType,
+  values : ReadOnlyArray[@arrow.Scalar?],
+) -> @arrow.ArrayData raise @arrow.ArrowError {
+  let builder = @arrow.ArrayBuilder::new(kind)
+  for value in values {
+    builder.append(value)
+  }
+  builder.finish()
+}
+
+///|
+fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
+  if name == "empty" {
+    let schema = @arrow.Schema::new([@arrow.Field::new("column", Utf8)])
+    return @ipc.write_stream(schema, [])
+  }
+  if name == "absent-schema-value" || name == "absent-field-value" {
+    let entries : ReadOnlyArray[@arrow.KeyValue] = [{ key: b"k", value: None, }]
+    let schema = if name == "absent-schema-value" {
+      @arrow.Schema::new([], metadata=entries)
+    } else {
+      @arrow.Schema::new([@arrow.Field::new("column", Utf8, metadata=entries)])
+    }
+    return @ipc.write_stream(schema, [])
+  }
+  if name != "basic" {
+    raise @arrow.Invalid("unknown writer fixture")
+  }
+  let signed : @arrow.DataType = Integer(Int64)
+  let unsigned : @arrow.DataType = Integer(UInt64)
+  let fields : ReadOnlyArray[@arrow.Field] = [
+    @arrow.Field::new("id", signed, nullable=false),
+    @arrow.Field::new("id", unsigned),
+    @arrow.Field::new("flag", Boolean),
+    @arrow.Field::new("label", Utf8, metadata=[
+      { key: b"unit", value: Some(b"text"), },
+      { key: b"empty", value: Some(b""), },
+    ]),
+    @arrow.Field::new("large_label", LargeUtf8),
+    @arrow.Field::new("raw", Binary),
+    @arrow.Field::new("large_raw", LargeBinary),
+    @arrow.Field::new("nulls", Null),
+  ]
+  let schema = @arrow.Schema::new(fields, metadata=[
+    { key: b"k", value: Some(b"first"), },
+    { key: b"k", value: Some(b""), },
+    { key: b"", value: Some(b"empty key"), },
+  ])
+  let columns : ReadOnlyArray[@arrow.ArrayData] = [
+    writer_column(signed, [
+      Some(Signed(-7L)),
+      Some(Signed(@int64.MIN_VALUE)),
+      Some(Signed(-3L)),
+      Some(Signed(-2L)),
+      Some(Signed(0L)),
+      Some(Signed(1L)),
+      Some(Signed(2L)),
+      Some(Signed(3L)),
+      Some(Signed(@int64.MAX_VALUE)),
+      Some(Signed(42L)),
+    ]),
+    writer_column(unsigned, [
+      Some(Unsigned(0UL)),
+      Some(Unsigned(@uint64.MAX_VALUE)),
+      None,
+      Some(Unsigned(3UL)),
+      Some(Unsigned(4UL)),
+      Some(Unsigned(5UL)),
+      Some(Unsigned(6UL)),
+      Some(Unsigned(7UL)),
+      None,
+      Some(Unsigned(9UL)),
+    ]),
+    writer_column(Boolean, [
+      Some(Boolean(false)),
+      Some(Boolean(true)),
+      Some(Boolean(false)),
+      None,
+      Some(Boolean(true)),
+      Some(Boolean(true)),
+      Some(Boolean(false)),
+      Some(Boolean(true)),
+      Some(Boolean(false)),
+      Some(Boolean(true)),
+    ]),
+    writer_column(Utf8, [
+      Some(Text("dropped")),
+      Some(Text("日本語")),
+      Some(Text("")),
+      None,
+      Some(Text("df")),
+      Some(Text("emoji 🧪")),
+      Some(Text("x")),
+      Some(Text("a\u{0}b")),
+      None,
+      Some(Text("later")),
+    ]),
+    writer_column(LargeUtf8, [
+      Some(Text("before")),
+      None,
+      Some(Text("一")),
+      Some(Text("")),
+      Some(Text("rz")),
+      Some(Text("e")),
+      Some(Text("f")),
+      None,
+      Some(Text("終")),
+      Some(Text("after")),
+    ]),
+    writer_column(Binary, [
+      Some(ByteString(b"drop")),
+      Some(ByteString(b"\x11")),
+      None,
+      Some(ByteString(b"\x00")),
+      Some(ByteString(b"ab")),
+      Some(ByteString(b"")),
+      None,
+      Some(ByteString(b"\xf0")),
+      Some(ByteString(b"z")),
+      Some(ByteString(b"end")),
+    ]),
+    writer_column(LargeBinary, [
+      Some(ByteString(b"drop")),
+      Some(ByteString(b"\xff\x00")),
+      None,
+      Some(ByteString(b"")),
+      Some(ByteString(b"cd")),
+      None,
+      Some(ByteString(b"\x00")),
+      None,
+      Some(ByteString(b"a")),
+      Some(ByteString(b"end")),
+    ]),
+    writer_column(Null, ReadOnlyArray::makei(10, _ => None)),
+  ]
+  let batch = @arrow.RecordBatch::new(schema, columns)
+  @ipc.write_stream(schema, [
+    batch.slice(1L, 8L),
+    batch.slice(5L, 0L),
+    batch.slice(9L, 1L),
+  ])
+}
+
+///|
+fn writer_response(name : String) -> Json {
+  try {
+    let bytes = writer_fixture(name)
+    { "kind": "ok", "hex": Json::string(@hex.encode(bytes[:])) }
+  } catch {
+    error => error_json(error, "write")
+  }
+}

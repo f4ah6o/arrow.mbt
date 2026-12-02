@@ -83,7 +83,8 @@ PyArrow との比較では 64 ビット整数、Decimal、日時の整数値を�
 スキーマと各フィールドのカスタムメタデータは、IPC の FlatBuffers を直接読み、順序、重複キー、空文字列、未設定の値を区別する。
 File は先頭メッセージとフッターのフィールド名とメタデータを照合する。
 メッセージとフッター自体のカスタムメタデータはこの照合の対象外とする。
-PyArrow が拒否する未設定値の保持は、合成フィクスチャで Reader の結果と Writer の IPC を直接検証する。
+PyArrow が拒否する未設定値も Reader と Core では保持する。
+Writer は相互運用性を優先し、未設定値を `Unsupported` として拒否する。
 旧 Interval の値は、PyArrow の Python 配列 API が型を公開していないため、検証済みのバッチから Arrow C Data Interface を通して読み出す。
 P1 の Core はバイト列と列バッファを受け取り、ファイル、プロセス、Node.js、C Data Interface の接続はホスト側で扱う。
 MoonArrow のコードを転用する場合は、元の著作権表示と MIT ライセンス文を保持する。 [Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html) [MoonArrow のライセンス](https://github.com/buildliming/MoonArrow/blob/8def3b84b78558d9a29ea46f318819f95252fac4/LICENSE)
@@ -189,3 +190,17 @@ Reader はスキーマの深さとフィールド数、メッセージ数、メ�
 Union は選択した型コードも照合し、値が同じ場合や NULL の場合でも区別する。
 プローブは全列で入力とのバッファ共有を確認する。
 MoonArrow の参照ベースラインは別のテストと結果ファイルで管理する。 [製品 IPC Reader の測定結果](IPC_READER_CONFORMANCE.md)
+
+## ARROW-005 の IPC Stream Writer
+
+最初の実装は `write_stream(schema, batches)`。既存の Arrow メモリモデルから非圧縮の IPC V5 Stream を組み立てる。
+スキーマを先に書くので、バッチなしのストリームも作成できる。
+空のバッチと 0 列のバッチでも行数を保持する。
+各バッチはストリームと同じスキーマでなければならず、論理値の完全検証を通してから書く。
+最初は Null、Boolean、整数、32/64 bit オフセットの可変長バイナリと UTF-8 をサポートする。
+スライスのビットマップは先頭ビットに詰め直し、可変長の値バッファを切り取り、オフセットをゼロ起点にする。
+出力の上限は 64 MiB。スキーマとバッチには既定 Reader と同じ件数上限を適用する。
+
+Writer の検証は、独立に構築した MoonBit のデータを PyArrow で解釈し、スキーマ、バッチ境界、論理値および順序付きメタデータを比較する。
+Arrow C++ が読み取れるよう、フィールドとスキーマのカスタムメタデータは明示的な値を必要とする。空の値と重複キーは保持する。
+File、残りの列型、辞書と圧縮、公式コーパスの書き戻しは別の段階で扱う。

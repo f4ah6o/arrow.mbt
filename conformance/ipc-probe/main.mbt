@@ -196,6 +196,7 @@ fn main {
   let args = @env.args()
   let start = if args[1] == "health" ||
     args[1] == "read" ||
+    args[1] == "write" ||
     args[1] == "regression" {
     1
   } else {
@@ -204,6 +205,8 @@ fn main {
   let mode = args[start]
   let result : Json = if mode == "health" {
     { "kind": "ok", "protocol": 1 }
+  } else if mode == "write" {
+    writer_response(args[start + 1])
   } else {
     let bytes = []
     for index in (start + 2)..<args.length() {
