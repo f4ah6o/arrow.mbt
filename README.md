@@ -23,6 +23,7 @@ moon test --target all
 
 `f4ah6o/arrow/ipc` の `write_stream(schema, batches)` は、非圧縮の IPC V5 Stream をバイト列として返す。
 Null、Boolean、8〜64 bit の符号付き・符号なし整数、Binary、Utf8、LargeBinary、LargeUtf8 に対応する。
+メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File、圧縮、辞書、その他の型は、この段階の Writer の対象外。 [Writer の設計と次の段階](ARCHITECTURE.md#arrow-005-の-ipc-stream-writer)
 
 ## 互換性を再測定する

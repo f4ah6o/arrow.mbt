@@ -55,7 +55,9 @@ def verify_basic(payload):
     expected_metadata = {
         "metadata": [["6b", b"first".hex()], ["6b", ""], ["", b"empty key".hex()]],
         "fields": [
-            {"name": field.name, "metadata": [["756e6974", "74657874"]] if i == 3 else [], "children": []}
+            {"name": field.name,
+             "metadata": [["756e6974", "74657874"], ["656d707479", ""]] if i == 3 else [],
+             "children": []}
             for i, field in enumerate(fields)
         ],
     }
@@ -75,6 +77,11 @@ def verify(target):
             if not payload.endswith(b"\xff\xff\xff\xff\x00\x00\x00\x00"):
                 raise ValueError(f"{target}: invalid or missing IPC end marker")
             validator(payload)
+        for name in ("absent-schema-value", "absent-field-value"):
+            response = invoke(command, "write", name)
+            if response != {"kind": "unsupported", "stage": "write",
+                            "reason": "IPC Stream writer requires metadata values"}:
+                raise ValueError(f"{target}: missing metadata value was not rejected: {response}")
     print(f"{target}: PyArrow validated IPC writer schema, batches and values")
 
 

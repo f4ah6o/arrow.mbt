@@ -16,6 +16,18 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     let schema = @arrow.Schema::new([@arrow.Field::new("column", Utf8)])
     return @ipc.write_stream(schema, [])
   }
+  if name == "absent-schema-value" || name == "absent-field-value" {
+    let entries : ReadOnlyArray[@arrow.KeyValue] = [{ key: b"k", value: None, }]
+    let schema = if name == "absent-schema-value" {
+      @arrow.Schema::new([], metadata=entries)
+    } else {
+      @arrow.Schema::new([@arrow.Field::new("column", Utf8, metadata=entries)])
+    }
+    return @ipc.write_stream(schema, [])
+  }
+  if name != "basic" {
+    raise @arrow.Invalid("unknown writer fixture")
+  }
   let signed : @arrow.DataType = Integer(Int64)
   let unsigned : @arrow.DataType = Integer(UInt64)
   let fields : ReadOnlyArray[@arrow.Field] = [
@@ -24,6 +36,7 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     @arrow.Field::new("flag", Boolean),
     @arrow.Field::new("label", Utf8, metadata=[
       { key: b"unit", value: Some(b"text"), },
+      { key: b"empty", value: Some(b""), },
     ]),
     @arrow.Field::new("large_label", LargeUtf8),
     @arrow.Field::new("raw", Binary),

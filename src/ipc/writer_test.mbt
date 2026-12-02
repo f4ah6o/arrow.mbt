@@ -1,7 +1,7 @@
 ///|
-test "stream writer keeps ordered metadata, including absent versus empty values" {
+test "stream writer keeps ordered metadata, including explicit empty values" {
   let schema = @arrow.Schema::new([@arrow.Field::new("first", Null)], metadata=[
-    { key: b"key", value: None, },
+    { key: b"key", value: Some(b"value"), },
     { key: b"key", value: Some(b""), },
   ])
   let column = @arrow.ArrayData::new(Null, 4L)
@@ -11,6 +11,25 @@ test "stream writer keeps ordered metadata, including absent versus empty values
   assert_eq(result.batches.length(), 1)
   assert_eq(result.batches[0].num_rows, 4L)
   assert_true(result.batches[0].columns[0].is_logically_null(3L))
+}
+
+///|
+test "stream writer rejects metadata with an absent value" {
+  let entries : ReadOnlyArray[@arrow.KeyValue] = [{ key: b"key", value: None, }]
+  for
+    schema in [
+      @arrow.Schema::new([], metadata=entries),
+      @arrow.Schema::new([@arrow.Field::new("field", Utf8, metadata=entries)]),
+    ] {
+    let rejected = try {
+      ignore(@ipc.write_stream(schema, []))
+      false
+    } catch {
+      Unsupported("IPC Stream writer requires metadata values") => true
+      _ => false
+    }
+    assert_true(rejected)
+  }
 }
 
 ///|

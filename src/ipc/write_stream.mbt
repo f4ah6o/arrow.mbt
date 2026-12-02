@@ -180,6 +180,7 @@ fn WireBytes::write_frame(
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, integer, Binary, Utf8 and their large variants.
+/// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
   schema : @arrow.Schema,

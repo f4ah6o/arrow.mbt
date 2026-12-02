@@ -37,14 +37,15 @@ fn WireBytes::write_metadata(
   }
   let vector = self.vector(entries.length(), 4, 4)
   for index, entry in entries {
-    let table = self.table([4, if entry.value is Some(_) { 4 } else { 0 }])
+    guard entry.value is Some(bytes) else {
+      raise @arrow.Unsupported("IPC Stream writer requires metadata values")
+    }
+    let table = self.table([4, 4])
     self.link(vector + 4 + 4 * index, table.pos)
     let key = self.string(entry.key)
     self.link(table.slots[0], key)
-    if entry.value is Some(bytes) {
-      let value = self.string(bytes)
-      self.link(table.slots[1], value)
-    }
+    let value = self.string(bytes)
+    self.link(table.slots[1], value)
   }
   vector
 }
