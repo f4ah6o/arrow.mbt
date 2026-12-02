@@ -88,6 +88,7 @@ pub(all) enum DataType {
   RunEndEncoded(Field, Field)
 }
 pub fn DataType::children(Self) -> ReadOnlyArray[Field]
+pub fn DataType::run_end_encoded(IntegerType, Field) -> Self raise ArrowError
 pub fn DataType::validate(Self) -> Unit raise ArrowError
 
 #derive(Eq, @debug.Debug)

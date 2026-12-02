@@ -116,6 +116,19 @@ pub(all) enum DataType {
 }
 
 ///|
+/// Constructs a run-end encoded type with the standard child names. The
+/// supplied value field retains its type, nullability and metadata.
+pub fn DataType::run_end_encoded(
+  run_end_type : IntegerType,
+  values : Field,
+) -> DataType raise ArrowError {
+  let ends = Field::new("run_ends", Integer(run_end_type), nullable=false)
+  let data_type = RunEndEncoded(ends, { ..values, name: "values", })
+  data_type.validate()
+  data_type
+}
+
+///|
 pub fn DataType::children(self : DataType) -> ReadOnlyArray[Field] {
   match self {
     List(field)

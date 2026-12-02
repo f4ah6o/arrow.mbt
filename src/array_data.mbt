@@ -2,8 +2,9 @@
 /// An Arrow array's physical buffers and child arrays.
 ///
 /// `buffers` contains the data buffers in Arrow layout order, without the
-/// optional validity bitmap. `offset` is measured in logical slots. Data
-/// buffers and child arrays still refer to the original storage after slicing.
+/// optional validity bitmap. `offset + i` locates logical slot `i` in this
+/// array's buffers. A position obtained for a child is relative to that
+/// child's logical start. Apply the child's own offset at its buffer access.
 pub struct ArrayData {
   data_type : DataType
   length : Int64
@@ -40,6 +41,8 @@ pub fn ArrayData::new(
 }
 
 ///|
+/// Slices in parent-local coordinates while retaining the original buffers,
+/// child views and dictionary view.
 pub fn ArrayData::slice(
   self : ArrayData,
   offset : Int64,
@@ -403,7 +406,21 @@ fn ArrayData::validate_runs(
   if runs.length != self.children[1].length {
     raise Invalid("run-end and value child lengths differ")
   }
-  let width = fixed_width(runs.data_type)
+  let (width, max_end) = match runs.data_type {
+    Integer(Int16) => (2, 32767L)
+    Integer(Int32) => (4, 2147483647L)
+    Integer(Int64) => (8, @int64.MAX_VALUE)
+    _ => raise Invalid("invalid run-end integer type")
+  }
+  if end > max_end {
+    raise Invalid("run-end array offset plus length exceeds the run-end type")
+  }
+  if runs.length == 0L {
+    if self.length != 0L {
+      raise Invalid("non-empty run-end array requires runs")
+    }
+    return
+  }
   let mut previous = 0L
   for i in runs.offset..<(runs.offset + runs.length) {
     let current = signed_bits(slot_bits(runs.buffers[0], i, width), width)
@@ -414,7 +431,7 @@ fn ArrayData::validate_runs(
     }
     previous = current
   }
-  if self.length != 0L && previous < end {
+  if previous < end {
     raise Invalid("run ends do not cover the array range")
   }
 }

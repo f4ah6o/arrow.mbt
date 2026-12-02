@@ -261,19 +261,15 @@ test "dictionary, dense union and run-end contents are range-checked" {
     })
     is Some(Invalid(_)),
   )
-  let ends = @arrow.Field::new("ends", Integer(Int16), nullable=false)
+  let ree_type = @arrow.DataType::run_end_encoded(Int16, field)
   let run_ends = @arrow.ArrayData::new(Integer(Int16), 2L, buffers=[
     byte_view(b"\x02\x00\x04\x00"),
   ])
-  let ree = @arrow.ArrayData::new(RunEndEncoded(ends, field), 4L, children=[
-    run_ends, values,
-  ])
+  let ree = @arrow.ArrayData::new(ree_type, 4L, children=[run_ends, values])
   assert_eq(ree.slice(3L, 1L).length, 1L)
   assert_true(
     failure(() => {
-      @arrow.ArrayData::new(RunEndEncoded(ends, field), 5L, children=[
-        run_ends, values,
-      ])
+      @arrow.ArrayData::new(ree_type, 5L, children=[run_ends, values])
     })
     is Some(Invalid(_)),
   )
