@@ -200,6 +200,15 @@ test "Map applies entries, key and value offsets at separate levels" {
   let child_index = selected.offset + entry_index
   assert_eq(test_byte(selected.children[0], child_index), Some(b'd'))
   assert_eq(test_byte(selected.children[1], child_index), Some(b'4'))
+  let typed = @arrow.NestedArray::new(sliced)
+  guard typed.get(0L) is Some(Elements(rows)) else {
+    fail("expected map entries")
+  }
+  guard @arrow.NestedArray::new(rows).get(0L) is Some(Fields(pair)) else {
+    fail("expected map key and value")
+  }
+  assert_eq(@arrow.PrimitiveArray::unsigned(pair[0]).get(0L), Some(100UL))
+  assert_eq(@arrow.PrimitiveArray::unsigned(pair[1]).get(0L), Some(52UL))
 }
 
 ///|
@@ -356,4 +365,89 @@ test "run-end bounds include empty arrays and empty slices for each integer widt
       is Some(Invalid(_)),
     )
   }
+}
+
+///|
+test "nested typed access returns shared child views from the reviewed slices" {
+  let bytes = b"__abcdef"
+  let child = @arrow.ArrayData::new(Integer(UInt8), 6L, offset=2L, buffers=[
+    byte_view(bytes),
+  ])
+  let field = @arrow.Field::new("item", child.data_type)
+  let struct_array = @arrow.ArrayData::new(Struct([field]), 2L, offset=1L, children=[
+    child,
+  ])
+  let struct_view = @arrow.NestedArray::new(struct_array).slice(1L, 1L)
+  guard struct_view.get(0L) is Some(Fields(fields)) else {
+    fail("expected struct fields")
+  }
+  assert_eq(@arrow.PrimitiveArray::unsigned(fields[0]).get(0L), Some(99UL))
+  assert_true(
+    physical_equal(fields[0].buffers[0].as_bytes_view().data(), bytes),
+  )
+
+  let lists = @arrow.ArrayData::new(FixedSizeList(field, 2), 2L, offset=1L, children=[
+    child,
+  ])
+  guard @arrow.NestedArray::new(lists).slice(1L, 1L).get(0L)
+    is Some(Elements(items)) else {
+    fail("expected list items")
+  }
+  assert_eq(items.offset, 6L)
+  assert_eq(@arrow.PrimitiveArray::unsigned(items).get(0L), Some(101UL))
+
+  let list_view = @arrow.ArrayData::new(
+    ListView(field),
+    2L,
+    offset=1L,
+    buffers=[
+      little_endian_slots(4, [-1L, 3L, 1L]),
+      little_endian_slots(4, [-1L, 1L, 2L]),
+    ],
+    children=[child],
+  )
+  guard @arrow.NestedArray::new(list_view).slice(1L, 1L).get(0L)
+    is Some(Elements(view_items)) else {
+    fail("expected list-view items")
+  }
+  assert_eq(view_items.offset, 3L)
+  assert_eq(view_items.length, 2L)
+
+  let union = @arrow.ArrayData::new(
+    Union(Dense, [42], [field]),
+    1L,
+    offset=1L,
+    buffers=[byte_view(b"?*"), little_endian_slots(4, [-1L, 3L])],
+    children=[child],
+  )
+  guard @arrow.NestedArray::new(union).get(0L) is Some(Selected(0, entry)) else {
+    fail("expected union child")
+  }
+  assert_eq(@arrow.PrimitiveArray::unsigned(entry).get(0L), Some(100UL))
+
+  let dictionary = @arrow.ArrayData::new(
+    Dictionary(UInt8, child.data_type, false),
+    1L,
+    offset=1L,
+    buffers=[byte_view(b"\xff\x03")],
+    dictionary=child,
+  )
+  guard @arrow.NestedArray::new(dictionary).get(0L) is Some(Value(entry)) else {
+    fail("expected dictionary value")
+  }
+  assert_eq(@arrow.PrimitiveArray::unsigned(entry).get(0L), Some(100UL))
+
+  let runs = @arrow.ArrayData::new(Integer(Int16), 2L, offset=1L, buffers=[
+    little_endian_slots(2, [0L, 3L, 7L]),
+  ])
+  let ree = @arrow.ArrayData::new(
+    @arrow.DataType::run_end_encoded(Int16, field),
+    4L,
+    offset=2L,
+    children=[runs, child.slice(0L, 2L)],
+  )
+  guard @arrow.NestedArray::new(ree).slice(1L, 2L).get(0L) is Some(Value(entry)) else {
+    fail("expected run value")
+  }
+  assert_eq(@arrow.PrimitiveArray::unsigned(entry).get(0L), Some(98UL))
 }

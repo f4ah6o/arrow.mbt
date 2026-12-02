@@ -132,3 +132,34 @@ run が存在する場合は、空スライスの位置も最後の run end 以�
 明示的に `RunEndEncoded` を構築した場合は、Core は指定されたフィールド名を保持する。
 将来の IPC Writer は REE を出力する境界で標準名を検証する。
 Map などの他のネスト型には REE の命名規則を適用しない。 [Arrow の Run-End Encoded Layout](https://arrow.apache.org/docs/format/Columnar.html#run-end-encoded-layout)
+
+## ARROW-003 の型付きアクセス
+
+`PrimitiveArray`、`BinaryArray`、`StringArray`、`DecimalArray`、`TemporalArray` は `ArrayData` のビューを保持し、`get` で指定された値を読む。
+NULL は `None`、範囲外は `Invalid` として扱う。
+整数は `Int64` または `UInt64`、Decimal は固定幅の二の補数から復元した任意精度整数とスケールで返す。
+日時は型の単位とタイムゾーンを維持し、整数の ticks を返す。
+
+`NestedArray` は要素または子の `ArrayData` を共有スライスとして返す。
+`ArrayData::is_physically_null` は自分の妥当性ビットを読み、Null 型では常に真を返す。
+`is_logically_null` は、辞書の参照先、Union で選択された子、または REE で選択された run の値まで辿る。
+List や Struct 自体の論理 NULL は親の妥当性で決まるため、子に NULL があっても親は有効になり得る。 [Arrow C++ ArrayData](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/cpp/src/arrow/array/data.h)
+
+`RecordBatch::new` は列の順序、型、行数と、トップレベルの非 null 許容フィールドの物理 NULL を検証する。
+`RecordBatch::validate_full` は列の論理値と、同じトップレベルのフィールドの論理 NULL を検証する。
+辞書インデックスの妥当性ビットと参照先の妥当性は別に保持する。
+行スライスでは各列のバッファを共有する。
+
+`ArrayBuilder` はスカラーを一つずつ受け取り、データ、オフセット、妥当性のバッファを構築する。
+`finish` の出力は後続の追加操作から独立したスナップショットとなる。
+ネスト型は検証済みの子配列と物理バッファを `ArrayData::new` に渡して組み立てる。
+
+文字列は厳密に UTF-8 をデコードし、Decimal は非スケール整数を宣言精度と照合する。
+Date64 は日単位の整合性を、Time は時刻単位に応じた一日内の範囲を検証する。
+型付きビューは取得した値を検証する。
+`ArrayData::validate_full` は対象ビューの論理値に加えて、保持しているすべての子ビュー、辞書、REE の両子ビューを検証する。
+親が参照していない位置も、保持された子ビューの範囲内なら検証する。
+その子ビュー自身の範囲外にある物理バッファの前置部分と、葉の NULL スロットは読み取らない。
+
+現在の PyArrow 差分検証は、PyArrow の生バッファを読み取って値と NULL 判定を照合し、その値を使った Builder の出力も PyArrow で再検証する。
+今後は独立した論理値から直接 Builder を駆動し、Reader から独立した比較経路を追加する。

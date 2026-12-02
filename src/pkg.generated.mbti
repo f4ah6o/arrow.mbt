@@ -2,6 +2,7 @@
 package "f4ah6o/arrow"
 
 import {
+  "moonbitlang/core/bigint",
   "moonbitlang/core/debug",
 }
 
@@ -16,6 +17,15 @@ pub(all) suberror ArrowError {
 }
 
 // Types and methods
+pub struct ArrayBuilder {
+  data_type : DataType
+  // private fields
+}
+pub fn ArrayBuilder::append(Self, Scalar?) -> Unit raise ArrowError
+pub fn ArrayBuilder::finish(Self) -> ArrayData raise ArrowError
+pub fn ArrayBuilder::length(Self) -> Int32
+pub fn ArrayBuilder::new(DataType) -> Self raise ArrowError
+
 pub struct ArrayData {
   data_type : DataType
   length : Int64
@@ -25,9 +35,19 @@ pub struct ArrayData {
   children : ReadOnlyArray[ArrayData]
   dictionary : ArrayData?
 }
+pub fn ArrayData::is_logically_null(Self, Int64) -> Bool raise ArrowError
+pub fn ArrayData::is_physically_null(Self, Int64) -> Bool raise ArrowError
 pub fn ArrayData::new(DataType, Int64, offset? : Int64, validity? : Bitmap, buffers? : ReadOnlyArray[BufferView], children? : ReadOnlyArray[Self], dictionary? : Self) -> Self raise ArrowError
 pub fn ArrayData::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn ArrayData::validate_full(Self) -> Unit raise ArrowError
 pub fn ArrayData::validity_view(Self) -> ValidityBitmap?
+
+pub struct BinaryArray {
+  data : ArrayData
+}
+pub fn BinaryArray::get(Self, Int64) -> BufferView? raise ArrowError
+pub fn BinaryArray::new(ArrayData) -> Self raise ArrowError
+pub fn BinaryArray::slice(Self, Int64, Int64) -> Self raise ArrowError
 
 pub struct Bitmap {
   bit_offset : Int64
@@ -91,6 +111,22 @@ pub fn DataType::children(Self) -> ReadOnlyArray[Field]
 pub fn DataType::run_end_encoded(IntegerType, Field) -> Self raise ArrowError
 pub fn DataType::validate(Self) -> Unit raise ArrowError
 
+pub struct DecimalArray {
+  data : ArrayData
+  scale : Int32
+  // private fields
+}
+pub fn DecimalArray::get(Self, Int64) -> DecimalValue? raise ArrowError
+pub fn DecimalArray::new(ArrayData) -> Self raise ArrowError
+pub fn DecimalArray::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn DecimalArray::validate(Self) -> Unit raise ArrowError
+
+#derive(Eq, @debug.Debug)
+pub struct DecimalValue {
+  unscaled : @bigint.BigInt
+  scale : Int32
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum DecimalWidth {
   Decimal32
@@ -140,12 +176,86 @@ pub(all) struct KeyValue {
   value : Bytes?
 }
 
+pub struct NestedArray {
+  data : ArrayData
+}
+pub fn NestedArray::get(Self, Int64) -> NestedValue? raise ArrowError
+pub fn NestedArray::new(ArrayData) -> Self raise ArrowError
+pub fn NestedArray::slice(Self, Int64, Int64) -> Self raise ArrowError
+
+pub(all) enum NestedValue {
+  Elements(ArrayData)
+  Fields(ReadOnlyArray[ArrayData])
+  Selected(Int32, ArrayData)
+  Value(ArrayData)
+}
+
+pub struct PrimitiveArray[T] {
+  data : ArrayData
+  // private fields
+}
+pub fn PrimitiveArray::boolean(ArrayData) -> Self[Bool] raise ArrowError
+pub fn PrimitiveArray::float16(ArrayData) -> Self[Float] raise ArrowError
+pub fn PrimitiveArray::float16_bits(ArrayData) -> Self[UInt16] raise ArrowError
+pub fn PrimitiveArray::float32(ArrayData) -> Self[Float] raise ArrowError
+pub fn PrimitiveArray::float64(ArrayData) -> Self[Double] raise ArrowError
+pub fn[T] PrimitiveArray::get(Self[T], Int64) -> T? raise ArrowError
+pub fn PrimitiveArray::signed(ArrayData) -> Self[Int64] raise ArrowError
+pub fn[T] PrimitiveArray::slice(Self[T], Int64, Int64) -> Self[T] raise ArrowError
+pub fn PrimitiveArray::unsigned(ArrayData) -> Self[UInt64] raise ArrowError
+
+pub struct RecordBatch {
+  schema : Schema
+  columns : ReadOnlyArray[ArrayData]
+  num_rows : Int64
+}
+pub fn RecordBatch::column(Self, Int32) -> ArrayData?
+pub fn RecordBatch::new(Schema, ReadOnlyArray[ArrayData], num_rows? : Int64) -> Self raise ArrowError
+pub fn RecordBatch::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn RecordBatch::validate_full(Self) -> Unit raise ArrowError
+
+pub(all) enum Scalar {
+  Boolean(Bool)
+  Signed(Int64)
+  Unsigned(UInt64)
+  Float16Bits(UInt16)
+  Float32(Float)
+  Float64(Double)
+  ByteString(Bytes)
+  Text(String)
+  Decimal(@bigint.BigInt)
+  Temporal(TemporalValue)
+}
+
 #derive(Eq, @debug.Debug)
 pub struct Schema {
   fields : ReadOnlyArray[Field]
   metadata : ReadOnlyArray[KeyValue]
 }
 pub fn Schema::new(ReadOnlyArray[Field], metadata? : ReadOnlyArray[KeyValue]) -> Self
+
+pub struct StringArray {
+  data : ArrayData
+}
+pub fn StringArray::get(Self, Int64) -> String? raise ArrowError
+pub fn StringArray::new(ArrayData) -> Self raise ArrowError
+pub fn StringArray::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn StringArray::validate(Self) -> Unit raise ArrowError
+
+pub struct TemporalArray {
+  data : ArrayData
+}
+pub fn TemporalArray::get(Self, Int64) -> TemporalValue? raise ArrowError
+pub fn TemporalArray::new(ArrayData) -> Self raise ArrowError
+pub fn TemporalArray::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn TemporalArray::validate(Self) -> Unit raise ArrowError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TemporalValue {
+  Ticks(Int64)
+  DayTime(Int32, Int32)
+  MonthDayNano(Int32, Int32, Int64)
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum TimeUnit {
