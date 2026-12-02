@@ -87,3 +87,48 @@ PyArrow が拒否する未設定値の保持は、合成フィクスチャで Re
 旧 Interval の値は、PyArrow の Python 配列 API が型を公開していないため、検証済みのバッチから Arrow C Data Interface を通して読み出す。
 P1 の Core はバイト列と列バッファを受け取り、ファイル、プロセス、Node.js、C Data Interface の接続はホスト側で扱う。
 MoonArrow のコードを転用する場合は、元の著作権表示と MIT ライセンス文を保持する。 [Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html) [MoonArrow のライセンス](https://github.com/buildliming/MoonArrow/blob/8def3b84b78558d9a29ea46f318819f95252fac4/LICENSE)
+
+## ARROW-002 の Core API
+
+`Buffer` は不変の `Bytes` を保持する。
+`BufferView` は元のバッファとバイト範囲を、`Bitmap` はバイトビューとビット範囲を保持する。
+どちらのスライスも範囲だけを更新する。
+`ValidityBitmap` は、ビットマップが省略された場合に全要素が有効な状態を表現する。
+
+`DataType` のネスト型は順序付きの子フィールドを持つ。
+`Schema` と `Field` は宣言順、同名フィールド、メタデータの重複キーと未設定値を保持する。
+コレクションは `ReadOnlyArray` を使い、構築時に検証した構造を参照先から変更できないようにする。
+
+`ArrayData` は論理オフセットと長さ、任意の妥当性ビットマップ、物理順のデータバッファ、子配列と辞書を保持する。
+構築時に必要なスロットの数と幅、子配列の型、可変長オフセット、辞書インデックスなどを検証する。
+物理レイアウトの整数はリトルエンディアンとして読み取る。
+UTF-8 の正当性や Decimal の各値の精度など、論理値の完全な検証はこの構築処理の対象外とする。
+`ArrayData` のスライスはバッファや子配列を共有し、論理的な参照範囲だけを変える。 [Arrow の物理メモリレイアウト](https://arrow.apache.org/docs/format/Columnar.html#physical-memory-layout)
+
+### ネスト型のオフセット
+
+配列の論理インデックスを `i` とすると、親配列のバッファは `p = parent.offset + i` の位置を参照する。
+子配列を選択して得たインデックス `j` は子配列の論理先頭を基準とする。
+子配列自身のバッファを参照するときに `child.offset + j` を使う。
+スライスは親の `offset` と `length` を更新し、子や辞書のビューはそのまま保持する。
+
+| 型 | 子配列の参照位置 |
+| --- | --- |
+| Struct | 各子の `j = p`。 |
+| FixedSizeList | 子の範囲は `[p × list_size, (p + 1) × list_size)`。 |
+| List / LargeList | 親のオフセットバッファの `p` と `p + 1` で子の範囲を定める。 |
+| ListView / LargeListView | 親の `p` から子の開始位置と長さを取得する。 |
+| Map | List と同じ方式で entries を参照し、entries の Struct が key と value の位置を決める。 |
+| DenseUnion | 親の `p` の型 ID で子を選び、同じスロットの値オフセットをその子の `j` に使う。 |
+| Dictionary | 親の `p` に格納した値を、辞書ビューの論理インデックス `j` として使う。 |
+| RunEndEncoded | run-end 子ビューの値から `p` を超える最初の run を選ぶ。その run の論理インデックスを values 子ビューに適用する。 |
+
+REE の親の `offset + length` は空配列でも run-end 型の最大値以下とする。
+run が存在する場合は、空スライスの位置も最後の run end 以下とする。
+全 run の子ビューは独立したオフセットを持つ。 [Arrow C++ の REE 境界検証](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/cpp/src/arrow/util/ree_util.cc#L197-L253)
+
+`DataType::run_end_encoded` は標準名の `run_ends` と `values` を持つ型を構築する。
+`values` の null 許容とメタデータは呼び出し元のフィールドから引き継ぐ。
+明示的に `RunEndEncoded` を構築した場合は、Core は指定されたフィールド名を保持する。
+将来の IPC Writer は REE を出力する境界で標準名を検証する。
+Map などの他のネスト型には REE の命名規則を適用しない。 [Arrow の Run-End Encoded Layout](https://arrow.apache.org/docs/format/Columnar.html#run-end-encoded-layout)

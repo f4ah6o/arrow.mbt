@@ -1,11 +1,174 @@
 // Generated using `moon info`, DON'T EDIT IT
 package "f4ah6o/arrow"
 
+import {
+  "moonbitlang/core/debug",
+}
+
 // Values
 
 // Errors
+#derive(@debug.Debug)
+pub(all) suberror ArrowError {
+  Invalid(String)
+  Unsupported(String)
+  LimitExceeded(String)
+}
 
 // Types and methods
+pub struct ArrayData {
+  data_type : DataType
+  length : Int64
+  offset : Int64
+  validity : Bitmap?
+  buffers : ReadOnlyArray[BufferView]
+  children : ReadOnlyArray[ArrayData]
+  dictionary : ArrayData?
+}
+pub fn ArrayData::new(DataType, Int64, offset? : Int64, validity? : Bitmap, buffers? : ReadOnlyArray[BufferView], children? : ReadOnlyArray[Self], dictionary? : Self) -> Self raise ArrowError
+pub fn ArrayData::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn ArrayData::validity_view(Self) -> ValidityBitmap?
+
+pub struct Bitmap {
+  bit_offset : Int64
+  length : Int64
+  // private fields
+}
+pub fn Bitmap::buffer(Self) -> BufferView
+pub fn Bitmap::get(Self, Int64) -> Bool?
+pub fn Bitmap::new(BufferView, Int64, bit_offset? : Int64) -> Self raise ArrowError
+pub fn Bitmap::slice(Self, Int64, Int64) -> Self raise ArrowError
+
+pub struct Buffer {
+  // private fields
+}
+pub fn Buffer::length(Self) -> Int32
+pub fn Buffer::new(Bytes) -> Self
+pub fn Buffer::view(Self) -> BufferView
+
+pub struct BufferView {
+  offset : Int32
+  length : Int32
+  // private fields
+}
+pub fn BufferView::as_bytes_view(Self) -> BytesView
+pub fn BufferView::get(Self, Int32) -> Byte?
+pub fn BufferView::slice(Self, Int32, Int32) -> Self raise ArrowError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DataType {
+  Null
+  Boolean
+  Integer(IntegerType)
+  FloatingPoint(FloatPrecision)
+  Decimal(DecimalWidth, Int32, Int32)
+  Date32
+  Date64
+  Time32(TimeUnit)
+  Time64(TimeUnit)
+  Timestamp(TimeUnit, String?)
+  Duration(TimeUnit)
+  Interval(IntervalUnit)
+  Binary
+  LargeBinary
+  BinaryView
+  Utf8
+  LargeUtf8
+  Utf8View
+  FixedSizeBinary(Int32)
+  List(Field)
+  LargeList(Field)
+  ListView(Field)
+  LargeListView(Field)
+  FixedSizeList(Field, Int32)
+  Struct(ReadOnlyArray[Field])
+  Map(Field, Bool)
+  Union(UnionMode, ReadOnlyArray[Int32], ReadOnlyArray[Field])
+  Dictionary(IntegerType, DataType, Bool)
+  RunEndEncoded(Field, Field)
+}
+pub fn DataType::children(Self) -> ReadOnlyArray[Field]
+pub fn DataType::run_end_encoded(IntegerType, Field) -> Self raise ArrowError
+pub fn DataType::validate(Self) -> Unit raise ArrowError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DecimalWidth {
+  Decimal32
+  Decimal64
+  Decimal128
+  Decimal256
+}
+
+#derive(Eq, @debug.Debug)
+pub struct Field {
+  name : String
+  data_type : DataType
+  nullable : Bool
+  metadata : ReadOnlyArray[KeyValue]
+}
+pub fn Field::new(String, DataType, nullable? : Bool, metadata? : ReadOnlyArray[KeyValue]) -> Self raise ArrowError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FloatPrecision {
+  Half
+  Single
+  Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum IntegerType {
+  Int8
+  Int16
+  Int32
+  Int64
+  UInt8
+  UInt16
+  UInt32
+  UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum IntervalUnit {
+  YearMonth
+  DayTime
+  MonthDayNano
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct KeyValue {
+  key : Bytes
+  value : Bytes?
+}
+
+#derive(Eq, @debug.Debug)
+pub struct Schema {
+  fields : ReadOnlyArray[Field]
+  metadata : ReadOnlyArray[KeyValue]
+}
+pub fn Schema::new(ReadOnlyArray[Field], metadata? : ReadOnlyArray[KeyValue]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TimeUnit {
+  Second
+  Millisecond
+  Microsecond
+  Nanosecond
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnionMode {
+  Sparse
+  Dense
+}
+
+pub struct ValidityBitmap {
+  bitmap : Bitmap?
+  length : Int64
+}
+pub fn ValidityBitmap::all_valid(Int64) -> Self raise ArrowError
+pub fn ValidityBitmap::from_bitmap(Bitmap) -> Self
+pub fn ValidityBitmap::is_valid(Self, Int64) -> Bool?
+pub fn ValidityBitmap::slice(Self, Int64, Int64) -> Self raise ArrowError
 
 // Type aliases
 

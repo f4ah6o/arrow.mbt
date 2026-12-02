@@ -1,0 +1,7 @@
+import {
+  "moonbitlang/core/int64",
+}
+
+import {
+  "moonbitlang/core/quickcheck" @qc,
+} for "test"

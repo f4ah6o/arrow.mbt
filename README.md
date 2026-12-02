@@ -5,6 +5,15 @@ P0 では公式 Arrow IPC コーパスを使い、MoonArrow の読み取りと�
 正常系の互換性、クラッシュ回帰、将来バージョンの拒否は集計表を分けて掲載する。
 測定結果は [CONFORMANCE.md](CONFORMANCE.md)、P1 の設計に向けた評価は [ARCHITECTURE.md](ARCHITECTURE.md) を参照。
 
+## Core をテストする
+
+ARROW-002 の Core は共有バッファ、ビットマップ、スキーマ、列の物理レイアウトを提供する。
+単体テストと QuickCheck を 4 ターゲットで実行する。 [Core API の設計](ARCHITECTURE.md#arrow-002-の-core-api)
+
+```sh
+moon test --target all
+```
+
 ## 互換性を再測定する
 
 MoonBit `1.0.0-rc1+3c0520448`、`moonrun`、Node.js `24.22.3`、Python 3.14、Git、Native ビルド用の C コンパイラを用意する。
