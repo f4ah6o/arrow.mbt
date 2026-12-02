@@ -1,0 +1,220 @@
+///|
+fn check_shared(input : Bytes, column : @arrow.ArrayData) -> Unit {
+  for buffer in column.buffers {
+    if !physical_equal(input, buffer.as_bytes_view().data()) {
+      abort("IPC value buffer copied")
+    }
+  }
+  if column.validity is Some(bitmap) {
+    if !physical_equal(input, bitmap.buffer().as_bytes_view().data()) {
+      abort("IPC validity buffer copied")
+    }
+  }
+  for child in column.children {
+    check_shared(input, child)
+  }
+  if column.dictionary is Some(dictionary) {
+    check_shared(input, dictionary)
+  }
+}
+
+///|
+fn reader_value(column : @arrow.ArrayData, index : Int64) -> Json raise {
+  if column.is_physically_null(index) {
+    return Json::null()
+  }
+  match column.data_type {
+    Interval(YearMonth) => {
+      let value = @arrow.TemporalArray::new(column).get(index)
+      guard value is Some(Ticks(ticks)) else {
+        abort("expected month interval")
+      }
+      [ticks.to_double()]
+    }
+    // Compare the on-wire value even for the pinned legacy Decimal inputs.
+    Decimal(width, _, _) => {
+      let width = match width {
+        Decimal32 => 4
+        Decimal64 => 8
+        Decimal128 => 16
+        Decimal256 => 32
+      }
+      let start = ((column.offset + index) * width.to_int64()).to_int()
+      let buffer = column.buffers[0]
+      let high = buffer.get(start + width - 1).unwrap().to_int()
+      let mut number = BigInt::from_int(
+        if high >= 128 {
+          high - 256
+        } else {
+          high
+        },
+      )
+      for byte = width - 2; byte >= 0; byte = byte - 1 {
+        number = number
+          .shl(8)
+          .add(BigInt::from_int(buffer.get(start + byte).unwrap().to_int()))
+      }
+      Json::string(number.to_string())
+    }
+    // For legacy Date64/Time fixtures the reference compares stored integers.
+    Date64 | Time32(_) | Time64(_) => {
+      let width = if column.data_type is Time32(_) { 4 } else { 8 }
+      let start = ((column.offset + index) * width.to_int64()).to_int()
+      let mut ticks = 0L
+      for i in 0..<width {
+        ticks = ticks |
+          (
+            column.buffers[0].get(start + i).unwrap().to_int().to_int64() <<
+            (i * 8)
+          )
+      }
+      if width == 4 {
+        ticks = ticks.to_int().to_int64()
+      }
+      Json::string(ticks.to_string())
+    }
+    _ if nested_kind(column) =>
+      match @arrow.NestedArray::new(column).get(index) {
+        None => Json::null()
+        Some(Elements(items)) => column_json(items)
+        Some(Fields(fields)) => {
+          let values = []
+          for child in fields {
+            values.push(reader_value(child, 0L))
+          }
+          Json::array(values)
+        }
+        Some(Selected(variant, child)) => {
+          guard column.data_type is Union(_, codes, _) else {
+            abort("expected union type codes")
+          }
+          [Json::number(codes[variant].to_double()), reader_value(child, 0L)]
+        }
+        Some(Value(child)) => reader_value(child, 0L)
+      }
+    _ => canonical(scalar(column, index))
+  }
+}
+
+///|
+fn column_json(column : @arrow.ArrayData) -> Json raise {
+  let values = []
+  for i in 0L..<column.length {
+    values.push(reader_value(column, i))
+  }
+  Json::array(values)
+}
+
+///|
+fn project(data : @ipc.IpcData) -> Json raise {
+  let batches : Array[Json] = []
+  for batch in data.batches {
+    let columns = []
+    for column in batch.columns {
+      columns.push(column_json(column))
+    }
+    batches.push({
+      "rows": Json::number(batch.num_rows.to_double()),
+      "columns": Json::array(columns),
+    })
+  }
+  {
+    "kind": "ok",
+    "data": {
+      "schema": {
+        "fields": fields_json(data.schema.fields),
+        "metadata": metadata(data.schema.metadata),
+      },
+      "batches": Json::array(batches),
+    },
+  }
+}
+
+///|
+fn error_json(error : @arrow.ArrowError, stage : String) -> Json {
+  let (kind, message) = match error {
+    Invalid(message) => ("invalid", message)
+    Unsupported(message) => ("unsupported", message)
+    LimitExceeded(message) => ("limit", message)
+  }
+  {
+    "kind": Json::string(kind),
+    "stage": Json::string(stage),
+    "reason": Json::string(message),
+  }
+}
+
+///|
+fn run(input : Bytes, format : String, mode : String) -> Json {
+  let decoded = Ok(
+    if format == "file" {
+      @ipc.read_file(input)
+    } else {
+      @ipc.read_stream(input)
+    },
+  ) catch {
+    error => Err(error)
+  }
+  match decoded {
+    Err(error) => error_json(error, "decode")
+    Ok(data) => {
+      for batch in data.batches {
+        for column in batch.columns {
+          check_shared(input, column)
+        }
+      }
+      try {
+        if mode == "regression" {
+          for batch in data.batches {
+            batch.validate_full()
+          }
+          { "kind": "ok" }
+        } else {
+          project(data)
+        }
+      } catch {
+        error =>
+          match error {
+            @arrow.Invalid(_)
+            | @arrow.Unsupported(_)
+            | @arrow.LimitExceeded(_) =>
+              // Validation errors after a successful decode are reported separately.
+              {
+                "kind": "invalid",
+                "stage": Json::string(mode),
+                "reason": Json::string(error.to_string()),
+              }
+            _ => abort(error.to_string())
+          }
+      }
+    }
+  }
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let start = if args[1] == "health" ||
+    args[1] == "read" ||
+    args[1] == "regression" {
+    1
+  } else {
+    2
+  }
+  let mode = args[start]
+  let result : Json = if mode == "health" {
+    { "kind": "ok", "protocol": 1 }
+  } else {
+    let bytes = []
+    for index in (start + 2)..<args.length() {
+      let chunk = @hex.decode(args[index][:]) catch {
+        _ => abort("invalid transport hex")
+      }
+      for byte in chunk {
+        bytes.push(byte)
+      }
+    }
+    run(Bytes::from_array(bytes[:]), args[start + 1], mode)
+  }
+  println(result.stringify())
+}

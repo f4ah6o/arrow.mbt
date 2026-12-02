@@ -1,0 +1,8 @@
+import {
+  "f4ah6o/arrow",
+  "f4ah6o/arrow/ipc",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/env",
+}
+
+pkgtype(kind: "executable")

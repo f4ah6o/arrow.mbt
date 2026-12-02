@@ -1,0 +1,50 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "f4ah6o/arrow/ipc"
+
+import {
+  "f4ah6o/arrow",
+}
+
+// Values
+pub fn read_file(Bytes, limits? : ReadLimits) -> IpcData raise @arrow.ArrowError
+
+pub fn read_stream(Bytes, limits? : ReadLimits) -> IpcData raise @arrow.ArrowError
+
+// Errors
+
+// Types and methods
+pub struct FileReader {
+  schema : @arrow.Schema
+  metadata : ReadOnlyArray[@arrow.KeyValue]
+  // private fields
+}
+pub fn FileReader::get_batch(Self, Int32) -> @arrow.RecordBatch raise @arrow.ArrowError
+pub fn FileReader::new(@arrow.BufferView, limits? : ReadLimits) -> Self raise @arrow.ArrowError
+pub fn FileReader::num_batches(Self) -> Int32
+
+pub struct IpcData {
+  schema : @arrow.Schema
+  batches : ReadOnlyArray[@arrow.RecordBatch]
+}
+
+pub(all) struct ReadLimits {
+  max_metadata_bytes : Int32
+  max_body_bytes : Int32
+  max_messages : Int32
+  max_fields : Int32
+  max_depth : Int32
+  max_rows : Int64
+  max_values_per_batch : Int64
+}
+pub fn ReadLimits::default() -> Self
+
+pub struct StreamReader {
+  schema : @arrow.Schema
+  // private fields
+}
+pub fn StreamReader::new(@arrow.BufferView, limits? : ReadLimits) -> Self raise @arrow.ArrowError
+pub fn StreamReader::next(Self) -> @arrow.RecordBatch? raise @arrow.ArrowError
+
+// Type aliases
+
+// Traits

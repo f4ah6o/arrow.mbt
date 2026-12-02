@@ -136,20 +136,22 @@ def canonical(kind, array):
     return [scalar_value(value) for value in array]
 
 
-def build_probe(work, target):
+def build_probe(work, target, name="typed"):
     arrow = work / "arrow"
     arrow.mkdir()
     for path in ("moon.mod", "README.md"):
         shutil.copyfile(ROOT / path, arrow / path)
     shutil.copytree(ROOT / "src", arrow / "src")
     probe = work / "probe"
-    shutil.copytree(ROOT / "conformance/typed-probe", probe)
+    shutil.copytree(ROOT / f"conformance/{name}-probe", probe)
+    if name != "typed":
+        shutil.copyfile(ROOT / "conformance/typed-probe/core_values.mbt", probe / "core_values.mbt")
     (work / "moon.work").write_text('members = ["arrow", "probe"]\n', encoding="utf-8")
     stdout = checked(["moon", "build", ".", "--target", target, "--release", "--output-json"], cwd=probe)
     artifact, = [
         row["path"] for row in map(json.loads, stdout.splitlines())
         if row.get("$message_type") == "artifact"
-        and row.get("package") == "f4ah6o/arrow-typed-conformance"
+        and row.get("package") == f"f4ah6o/arrow-{name}-conformance"
         and row.get("target_backend") == target
     ]
     launcher = {"js": ["node"], "wasm": ["moonrun"], "wasm-gc": ["moonrun"]}

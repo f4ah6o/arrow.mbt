@@ -14,6 +14,11 @@ Core は共有バッファ、スキーマ、型付き列アクセス、ArrayBuil
 moon test --target all
 ```
 
+## IPC を読み取る
+
+`f4ah6o/arrow/ipc` の `read_stream` と `read_file` は IPC のバイト列からスキーマとバッチを返す。
+順次取得には `StreamReader`、バッチ番号での取得には `FileReader` を使える。 [製品 IPC の測定結果](IPC_READER_CONFORMANCE.md) [Reader の設計](ARCHITECTURE.md#arrow-004-の-ipc-reader)
+
 ## 互換性を再測定する
 
 MoonBit `1.0.0-rc1+3c0520448`、`moonrun`、Node.js `24.22.3`、Python 3.14、Git、Native ビルド用の C コンパイラを用意する。
@@ -26,6 +31,7 @@ python -m pip install -r conformance/requirements.txt
 python -m unittest discover -s scripts
 python scripts/typed_array_reference.py
 python scripts/conformance.py --check
+python scripts/ipc_reader_conformance.py --check
 ```
 
 型付き配列の検証は、PyArrow のバッファを Core で読み取り、Builder の出力を PyArrow で検証する。

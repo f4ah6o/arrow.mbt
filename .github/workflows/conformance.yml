@@ -48,6 +48,13 @@ jobs:
         run: python scripts/typed_array_reference.py --target "${{ matrix.target }}"
       - name: Measure the corpus
         run: python scripts/conformance.py --target "${{ matrix.target }}" --output results
+      - name: Measure the product IPC Reader
+        run: python scripts/ipc_reader_conformance.py --target "${{ matrix.target }}" --output product-ipc-results
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: product-ipc-${{ matrix.target }}
+          path: product-ipc-results/${{ matrix.target }}.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -79,4 +86,16 @@ jobs:
         with:
           name: ipc-report
           path: results/
+          if-no-files-found: error
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: product-ipc-*
+          path: product-ipc-results
+          merge-multiple: true
+      - name: Verify the product IPC Reader baseline
+        run: python scripts/ipc_reader_conformance.py --collect --output product-ipc-results --check
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: product-ipc-report
+          path: product-ipc-results/
           if-no-files-found: error
