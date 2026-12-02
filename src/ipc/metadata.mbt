@@ -169,7 +169,13 @@ fn field_type(
         _ => raise @arrow.Unsupported("IPC time width")
       }
     }
-    10L => Timestamp(time_unit(table.number(0, 2, 0L)), table.text(1))
+    10L => {
+      let timezone = match table.text(1) {
+        Some("") => None
+        other => other
+      }
+      Timestamp(time_unit(table.number(0, 2, 0L)), timezone)
+    }
     11L =>
       Interval(
         match table.number(0, 2, 0L) {

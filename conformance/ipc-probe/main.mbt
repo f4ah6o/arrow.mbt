@@ -84,7 +84,13 @@ fn reader_value(column : @arrow.ArrayData, index : Int64) -> Json raise {
           }
           Json::array(values)
         }
-        Some(Selected(_, child)) | Some(Value(child)) => reader_value(child, 0L)
+        Some(Selected(variant, child)) => {
+          guard column.data_type is Union(_, codes, _) else {
+            abort("expected union type codes")
+          }
+          [Json::number(codes[variant].to_double()), reader_value(child, 0L)]
+        }
+        Some(Value(child)) => reader_value(child, 0L)
       }
     _ => canonical(scalar(column, index))
   }

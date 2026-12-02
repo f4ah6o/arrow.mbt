@@ -2,10 +2,12 @@
 """Measure the product IPC Reader against the pinned Arrow corpus."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import struct
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
@@ -18,6 +20,7 @@ from conformance import (
     DATA, MOONC_VERSION, ROOT, TARGETS, UPSTREAMS, checked, classify_read, fetch, health_check,
     invoke, json_report, load_cases, load_inputs,
 )
+from ipc_schema import schema_tables
 from typed_array_reference import build_probe
 
 
@@ -43,18 +46,33 @@ def field_model(field, wire):
     }
 
 
-def value_model(value):
-    if at.is_union(value.type):
-        return value_model(value.value) if value.value is not None else None
+def value_model(array, index):
+    if at.is_union(array.type):
+        # PyArrow's UnionScalar loses the selected type code for null children;
+        # type_codes also ignores the parent offset on sliced arrays.
+        position = array.offset + index
+        buffers = array.buffers()
+        code = struct.unpack_from("=b", buffers[1], position)[0]
+        child = array.field(array.type.type_codes.index(code))
+        child_index = (struct.unpack_from("=i", buffers[2], position * 4)[0]
+                       if array.type.mode == "dense" else index)
+        return [code, value_model(child, child_index)]
+    if isinstance(array, pa.ExtensionArray):
+        return value_model(array.storage, index)
+    if at.is_dictionary(array.type):
+        key = array.indices[index].as_py()
+        return None if key is None else value_model(array.dictionary, key)
+    if at.is_run_end_encoded(array.type):
+        run = bisect_right(array.run_ends, array.offset + index, key=lambda end: end.as_py())
+        return value_model(array.values, run)
+    value = array[index]
     if not value.is_valid:
         return None
-    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar, pa.ExtensionScalar)):
-        return value_model(value.value)
     if isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar,
                           pa.ListViewScalar, pa.LargeListViewScalar, pa.MapScalar)):
-        return [value_model(child) for child in value.values]
+        return column_model(value.values)
     if at.is_struct(value.type):
-        return [value_model(value[i]) for i in range(value.type.num_fields)]
+        return [value_model(array.field(i), index) for i in range(value.type.num_fields)]
     if at.is_decimal(value.type):
         signed, digits, _ = value.as_py().as_tuple()
         return ("-" if signed else "") + "".join(map(str, digits))
@@ -64,6 +82,10 @@ def value_model(value):
     return scalar_value(value)
 
 
+def column_model(array):
+    return [value_model(array, i) for i in range(len(array))]
+
+
 def smoke_product(command):
     entries = pa.KeyValueMetadata([(b"k", b"a"), (b"k", b""), (b"", b"empty")])
     schema = pa.schema([pa.field("value", pa.int64(), metadata=entries)], metadata=entries)
@@ -71,7 +93,7 @@ def smoke_product(command):
                for values in ([-(2**63), None], [2**63 - 1])]
     for file_format in ("file", "stream"):
         payload = ipc_bytes(schema, batches, file_format)
-        expected = reference(payload, file_format, scalar_reader=value_model, field_reader=field_model)
+        expected = reference(payload, file_format, column_reader=column_model, field_reader=field_model)
         measured = classify_read("compare", invoke(command, "read", file_format, payload), expected)
         if measured["status"] != "PASS":
             raise ValueError(f"{file_format}: product smoke test failed: {measured}")
@@ -88,12 +110,14 @@ def smoke_product(command):
         column = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), pa.array(values))
         dictionaries.append(pa.RecordBatch.from_arrays([column], schema=dictionary_schema))
     payload = ipc_bytes(dictionary_schema, dictionaries, "stream")
-    expected = reference(payload, "stream", scalar_reader=value_model, field_reader=field_model)
+    expected = reference(payload, "stream", column_reader=column_model, field_reader=field_model)
     measured = classify_read("compare", invoke(command, "read", "stream", payload), expected)
     if measured["status"] != "PASS":
         raise ValueError(f"dictionary replacement smoke test failed: {measured}")
 
     smoke_dictionary_before_definition(command)
+    smoke_timestamp_empty_timezone(command)
+    smoke_union_variants(command)
 
 
 def smoke_dictionary_before_definition(command):
@@ -108,7 +132,7 @@ def smoke_dictionary_before_definition(command):
 
     for initial_indices in ([], [None, None]):
         payload = ipc_bytes(schema, [batch(initial_indices, []), batch([0], [["later"]])], "stream")
-        expected = reference(payload, "stream", scalar_reader=value_model, field_reader=field_model)
+        expected = reference(payload, "stream", column_reader=column_model, field_reader=field_model)
         messages = list(pa.ipc.MessageReader.open_stream(payload))
         if [message.type for message in messages] != [
             "schema", "dictionary", "record batch", "dictionary", "record batch",
@@ -132,6 +156,66 @@ def smoke_dictionary_before_definition(command):
         "invalid", "decode", "missing IPC dictionary batch",
     ):
         raise ValueError(f"live dictionary key without a definition was not rejected: {rejected}")
+
+
+def smoke_timestamp_empty_timezone(command):
+    # Use a different unit for the named zone so FlatBuffers does not share its vtable.
+    schema = pa.schema([
+        ("explicit_empty", pa.timestamp("ms", tz="UTC")),
+        ("implicit_empty", pa.timestamp("ms")),
+        ("with_zone", pa.timestamp("s", tz="UTC")),
+    ])
+    batch = pa.RecordBatch.from_arrays([pa.array([0, None], type=field.type) for field in schema], schema=schema)
+    for file_format in ("file", "stream"):
+        payload = bytearray(ipc_bytes(schema, [batch], file_format))
+        for index, (buf, table) in enumerate(schema_tables(payload, file_format)):
+            field = next(buf.vector(table, 1))
+            timestamp = buf.ref(field, 3)
+            if buf.string(timestamp, 1) != b"UTC":
+                raise ValueError("timestamp smoke test has no timezone to rewrite")
+            if index == 0:
+                # Keep the field present, but encode an empty FlatBuffer string.
+                zone = buf.ref(timestamp, 1)
+                struct.pack_into("<IB", buf.data, zone, 0, 0)
+            else:
+                # The file header omits the same timezone that the footer spells empty.
+                vtable = timestamp - buf.unpack("<i", timestamp)
+                struct.pack_into("<H", buf.data, vtable + 6, 0)
+        payload = bytes(payload)
+        expected = reference(payload, file_format, column_reader=column_model, field_reader=field_model)
+        if [field["type"][2] for field in expected["schema"]["fields"]] != [None, None, "UTC"]:
+            raise ValueError("timestamp smoke test normalized the wrong timezone")
+        measured = classify_read("compare", invoke(command, "read", file_format, payload), expected)
+        if measured["status"] != "PASS":
+            raise ValueError(f"{file_format}: empty timezone smoke test failed: {measured}")
+
+
+def smoke_union_variants(command):
+    codes = pa.array([5, 19, 5, 19], type=pa.int8())
+    names, type_codes = ["left", "right"], [5, 19]
+    dense = pa.UnionArray.from_dense(
+        codes, pa.array([0, 0, 1, 1], type=pa.int32()),
+        [pa.array([42, None]), pa.array([42, None])], field_names=names, type_codes=type_codes,
+    )
+    sparse = pa.UnionArray.from_sparse(
+        codes, [pa.array([42, None, None, None]), pa.array([None, 42, None, None])],
+        field_names=names, type_codes=type_codes,
+    )
+    nested = pa.ListArray.from_arrays(pa.array([0, 2, 4], type=pa.int32()), sparse)
+    union_batch = pa.RecordBatch.from_arrays([dense, sparse], names=["dense", "sparse"])
+    nested_batch = pa.RecordBatch.from_arrays([nested], names=["nested_sparse"])
+    variants = [[5, "42"], [19, "42"], [5, None], [19, None]]
+    for file_format in ("file", "stream"):
+        for batch, expected_columns in (
+            (union_batch, [variants, variants]), (nested_batch, [[variants[:2], variants[2:]]]),
+        ):
+            payload = ipc_bytes(batch.schema, [batch], file_format)
+            expected = reference(payload, file_format, column_reader=column_model, field_reader=field_model)
+            if expected["batches"][0]["columns"] != expected_columns:
+                raise ValueError("union smoke test did not preserve variant codes")
+            measured = classify_read("compare", invoke(command, "read", file_format, payload), expected)
+            if measured["status"] != "PASS":
+                raise ValueError(f"{file_format}: union variant smoke test failed: {measured}")
 
 
 def measure(target, inputs):
@@ -209,7 +293,7 @@ def run(args):
             expected = None
             if case["expectation"] == "compare":
                 expected = reference(payload, case["format"], case["legacy_columns"],
-                                     scalar_reader=value_model, field_reader=field_model)
+                                     column_reader=column_model, field_reader=field_model)
             inputs.append((case, payload, expected))
     artifacts = {}
     for target in targets:
