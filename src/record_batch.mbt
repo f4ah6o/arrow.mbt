@@ -7,6 +7,8 @@ pub struct RecordBatch {
 }
 
 ///|
+/// Checks schema, row counts and physical nullability. Use validate_full
+/// to check logical nullability through encoded columns and validate values.
 pub fn RecordBatch::new(
   schema : Schema,
   columns : ReadOnlyArray[ArrayData],
@@ -60,5 +62,18 @@ pub fn RecordBatch::slice(
     schema: self.schema,
     columns: self.columns.map(column => column.slice(offset, length)),
     num_rows: length,
+  }
+}
+
+///|
+/// Validates the retained views and the logical nullability of top-level fields.
+pub fn RecordBatch::validate_full(self : RecordBatch) -> Unit raise ArrowError {
+  for index in 0..<self.columns.length() {
+    let column = self.columns[index]
+    let field = self.schema.fields[index]
+    column.validate_full()
+    if !field.nullable && column.has_encoded_nulls() {
+      raise Invalid("logical null in non-nullable field " + field.name)
+    }
   }
 }

@@ -19,6 +19,11 @@ fn data_type(kind : String) -> @arrow.DataType raise @arrow.ArrowError {
     "null" => Null
     "bool" => Boolean
     "i8" => Integer(Int8)
+    "i16" => Integer(Int16)
+    "i32" => Integer(Int32)
+    "u8" => Integer(UInt8)
+    "u16" => Integer(UInt16)
+    "u32" => Integer(UInt32)
     "i64" => Integer(Int64)
     "u64" => Integer(UInt64)
     "f16" => FloatingPoint(Half)
@@ -43,6 +48,33 @@ fn data_type(kind : String) -> @arrow.DataType raise @arrow.ArrowError {
     "duration" => Duration(Microsecond)
     "interval" => Interval(MonthDayNano)
     "list_i8" => List(@arrow.Field::new("item", Integer(Int8)))
+    "fixed_list" => FixedSizeList(@arrow.Field::new("item", Integer(Int8)), 2)
+    "list_view" => ListView(@arrow.Field::new("item", Integer(Int8)))
+    "large_list_view" => LargeListView(@arrow.Field::new("item", Integer(Int8)))
+    "struct" | "dense" | "sparse" => {
+      let fields : ReadOnlyArray[@arrow.Field] = [
+        @arrow.Field::new("s", Utf8),
+        @arrow.Field::new("n", Integer(Int8)),
+      ]
+      match kind {
+        "dense" => Union(Dense, [5, 9], fields)
+        "sparse" => Union(Sparse, [5, 9], fields)
+        _ => Struct(fields)
+      }
+    }
+    "map_entries" =>
+      Struct([
+        @arrow.Field::new("key", Utf8, nullable=false),
+        @arrow.Field::new("value", Integer(Int8)),
+      ])
+    "map" =>
+      Map(
+        @arrow.Field::new("entries", data_type("map_entries"), nullable=false),
+        false,
+      )
+    "dictionary" => Dictionary(Int8, Utf8, false)
+    "ree" =>
+      @arrow.DataType::run_end_encoded(Int16, @arrow.Field::new("values", Utf8))
     _ => raise @arrow.Unsupported(kind)
   }
 }
@@ -67,6 +99,12 @@ fn read_array(json : Json) -> @arrow.ArrayData raise {
     buffers.push(read_buffer(inputs[i]))
   }
   let children = field(json, "children").as_array().unwrap().map(read_array)
+  let dictionary_json = field(json, "dictionary")
+  let dictionary = if dictionary_json.as_null() is Some(_) {
+    None
+  } else {
+    Some(read_array(dictionary_json))
+  }
   @arrow.ArrayData::new(
     data_type(text(json, "kind")),
     length,
@@ -74,6 +112,7 @@ fn read_array(json : Json) -> @arrow.ArrayData raise {
     buffers=ReadOnlyArray::from_array(buffers[:]),
     children=ReadOnlyArray::from_array(children[:]),
     validity?,
+    dictionary?,
   )
 }
 
@@ -164,46 +203,92 @@ fn canonical(value : @arrow.Scalar?) -> Json {
 }
 
 ///|
+fn nested_kind(data : @arrow.ArrayData) -> Bool {
+  data.data_type
+  is (List(_)
+  | LargeList(_)
+  | ListView(_)
+  | LargeListView(_)
+  | FixedSizeList(_, _)
+  | Map(_, _)
+  | Struct(_)
+  | Dictionary(_, _, _)
+  | RunEndEncoded(_, _)
+  | Union(_, _, _))
+}
+
+///|
+fn nested_canonical(data : @arrow.ArrayData, row : Int64) -> Json raise {
+  if !nested_kind(data) {
+    return canonical(scalar(data, row))
+  }
+  match @arrow.NestedArray::new(data).get(row) {
+    None => Json::null()
+    Some(Elements(items)) => {
+      let values = []
+      for item in 0L..<items.length {
+        values.push(nested_canonical(items, item))
+      }
+      Json::array(values)
+    }
+    Some(Fields(fields)) => {
+      let values = []
+      for child in fields {
+        values.push(nested_canonical(child, 0L))
+      }
+      Json::array(values)
+    }
+    Some(Selected(_, child)) | Some(Value(child)) => nested_canonical(child, 0L)
+  }
+}
+
+///|
 fn compare_column(data : @arrow.ArrayData) -> Json raise {
   let values = []
-  if data.data_type is List(_) {
-    let list = @arrow.NestedArray::new(data)
-    for row in 0L..<data.length {
-      let value = match list.get(row) {
-        None => Json::null()
-        Some(Elements(items)) => {
-          let elements = []
-          for item in 0L..<items.length {
-            elements.push(canonical(scalar(items, item)))
-          }
-          Json::array(elements)
-        }
-        _ => abort("expected a list entry")
-      }
-      values.push(value)
-    }
-    return { "values": Json::array(values), "built": Json::null() }
+  let physical = []
+  let logical = []
+  let builder = if nested_kind(data) {
+    None
+  } else {
+    Some(@arrow.ArrayBuilder::new(data.data_type))
   }
-  let builder = @arrow.ArrayBuilder::new(data.data_type)
   for row in 0L..<data.length {
-    let value = scalar(data, row)
-    values.push(canonical(value))
-    builder.append(value)
+    physical.push(Json::boolean(data.is_physically_null(row)))
+    logical.push(Json::boolean(data.is_logically_null(row)))
+    match builder {
+      None => values.push(nested_canonical(data, row))
+      Some(builder) => {
+        let value = scalar(data, row)
+        values.push(canonical(value))
+        builder.append(value)
+      }
+    }
   }
-  let output = builder.finish()
-  let buffer_json = (buffer : @arrow.BufferView) => {
-    Json::string(@hex.encode(buffer.as_bytes_view()))
+  let built = match builder {
+    None => Json::null()
+    Some(builder) => {
+      let output = builder.finish()
+      let buffer_json = (buffer : @arrow.BufferView) => {
+        Json::string(@hex.encode(buffer.as_bytes_view()))
+      }
+      let buffers = [
+        match output.validity {
+          Some(bits) => buffer_json(bits.buffer())
+          None => Json::null()
+        },
+      ]
+      for buffer in output.buffers {
+        buffers.push(buffer_json(buffer))
+      }
+      Json::array(buffers)
+    }
   }
-  let buffers = [
-    match output.validity {
-      Some(bits) => buffer_json(bits.buffer())
-      None => Json::null()
-    },
-  ]
-  for buffer in output.buffers {
-    buffers.push(buffer_json(buffer))
+  {
+    "values": Json::array(values),
+    "built": built,
+    "physical_nulls": Json::array(physical),
+    "logical_nulls": Json::array(logical),
   }
-  { "values": Json::array(values), "built": Json::array(buffers) }
 }
 
 ///|
@@ -218,6 +303,7 @@ fn compare(input : Json) -> Json raise {
     ReadOnlyArray::from_array(columns[:]),
   )
   let sliced = batch.slice(integer(input, "start"), integer(input, "take"))
+  sliced.validate_full()
   let results = []
   for column in sliced.columns {
     results.push(compare_column(column))

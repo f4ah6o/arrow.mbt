@@ -14,11 +14,19 @@ from conformance import ROOT, TARGETS, checked
 
 def fixtures():
     def sample(kind, dtype, initial, edge, zero, other):
-        return kind, pa.array([initial, initial, edge, None, zero, other], type=dtype).slice(1)
+        return kind, pa.array([initial, initial, edge, None, zero, other], type=dtype)
 
     yield sample("null", pa.null(), None, None, None, None)
     yield sample("bool", pa.bool_(), False, True, False, True)
     yield sample("i8", pa.int8(), 5, -128, 0, 127)
+    for kind, dtype, edge, other in (
+        ("i16", pa.int16(), -(2**15), 2**15 - 1),
+        ("i32", pa.int32(), -(2**31), 2**31 - 1),
+        ("u8", pa.uint8(), 2**8 - 1, 42),
+        ("u16", pa.uint16(), 2**16 - 1, 42),
+        ("u32", pa.uint32(), 2**32 - 1, 42),
+    ):
+        yield sample(kind, dtype, 5, edge, 0, other)
     yield sample("i64", pa.int64(), 5, -(2**63), 0, 2**63 - 1)
     yield sample("u64", pa.uint64(), 5, 2**64 - 1, 0, 2**53 + 1)
     for kind, dtype in (("f16", pa.float16()), ("f32", pa.float32()), ("f64", pa.float64())):
@@ -48,23 +56,73 @@ def fixtures():
         yield sample(kind, dtype, 0, edge, 0, other)
     yield sample("interval", pa.month_day_nano_interval(), (1, 0, 0),
                  (-3, 5, -9007199254740993), (0, 0, 0), (1, -8, 9007199254740993))
-    yield sample("list_i8", pa.list_(pa.int8()), [1, 2], [7, None, -128], [], [0, 127])
+    for kind, dtype in (
+        ("list_i8", pa.list_(pa.int8())),
+        ("list_view", pa.list_view(pa.int8())),
+        ("large_list_view", pa.large_list_view(pa.int8())),
+    ):
+        yield sample(kind, dtype, [1, 2], [7, None, -128], [], [0, 127])
+    yield sample("fixed_list", pa.list_(pa.int8(), 2), [1, 2], [7, None], [None, None], [0, 127])
+    yield sample("struct", pa.struct([("s", pa.string()), ("n", pa.int8())]),
+                 {"s": "first", "n": 1}, {"s": None, "n": 7},
+                 {"s": None, "n": None}, {"s": "last", "n": -128})
+    yield sample("map", pa.map_(pa.string(), pa.int8()), [("a", 1)],
+                 [("b", None), ("a", 7)], [], [("c", -128)])
+    dictionary = pa.array(["unused-prefix", "value", None, "other"]).slice(1)
+    indices = pa.array([0, 0, 1, None, 0, 2], type=pa.int8())
+    yield "dictionary", pa.DictionaryArray.from_arrays(indices, dictionary)
+    yield "ree", pa.RunEndEncodedArray.from_arrays(
+        pa.array([2, 4, 5, 6], type=pa.int16()), pa.array(["first", None, "last", None]),
+    )
+
+    ids = pa.array([5, 9, 5, 9, 5, 9], type=pa.int8())
+    yield "dense", pa.UnionArray.from_dense(
+        ids, pa.array([0, 0, 1, 1, 2, 2], type=pa.int32()),
+        [pa.array(["a", None, "b"]), pa.array([1, None, 2], type=pa.int8())],
+        field_names=["s", "n"], type_codes=[5, 9],
+    )
+    yield "sparse", pa.UnionArray.from_sparse(
+        ids, [pa.array(["a", None, None, None, "b", None]),
+              pa.array([None, 1, None, None, None, 2], type=pa.int8())],
+        field_names=["s", "n"], type_codes=[5, 9],
+    )
 
 
-def input_column(kind, array, name):
-    buffers = array.buffers()
-    children = []
-    if kind == "list_i8":
-        children.append(input_column("i8", array.values, "item"))
-        buffers = buffers[:2]
+NESTED_KINDS = {"list_i8", "fixed_list", "list_view", "large_list_view", "struct",
+                "map", "dictionary", "ree", "dense", "sparse"}
+ENCODED_KINDS = {"dictionary", "ree", "dense", "sparse"}
+
+
+def input_column(kind, array, name, start=0):
+    # Struct and sparse union field() return sliced children. Extract child
+    # views before applying the test's additional parent slice.
+    if kind in {"list_i8", "fixed_list", "list_view", "large_list_view"}:
+        children = [input_column("i8", array.values, "item")]
+    elif kind in {"struct", "map_entries", "dense", "sparse"}:
+        children = [input_column("string", array.field(0), array.type.field(0).name),
+                    input_column("i8", array.field(1), array.type.field(1).name)]
+    elif kind == "map":
+        children = [input_column("map_entries", array.values, "entries")]
+    elif kind == "ree":
+        children = [input_column("i16", array.run_ends, "run_ends"),
+                    input_column("string", array.values, "values")]
+    else:
+        children = []
+    dictionary = input_column("string", array.dictionary, "dictionary") if kind == "dictionary" else None
+    view = array.slice(start)
+    buffers = view.buffers()
+    if children:
+        buffers = buffers[:view.type.num_buffers]
     return {
-        "kind": kind, "name": name, "offset": array.offset, "length": len(array),
+        "kind": kind, "name": name, "offset": view.offset, "length": len(view),
         "buffers": [memoryview(buffer).hex() if buffer is not None else None for buffer in buffers],
-        "children": children,
+        "children": children, "dictionary": dictionary,
     }
 
 
 def canonical(kind, array):
+    if kind in ENCODED_KINDS:
+        return [None if value.as_py() is None else scalar_value(value.value) for value in array]
     if kind in {"d32", "d64", "d128", "d256"}:
         def unscaled(scalar):
             if not scalar.is_valid:
@@ -103,10 +161,10 @@ def verify(target):
     names = ["duplicate", "duplicate"] + [kind for kind, _ in fixtures_by_column[2:]]
     batch = pa.RecordBatch.from_arrays([array for _, array in fixtures_by_column], names=names)
     batch.validate(full=True)
-    expected = batch.slice(1, 4)
+    expected = batch.slice(2, 4)
     request = {
         "start": 1, "take": 4,
-        "columns": [input_column(kind, array, name)
+        "columns": [input_column(kind, array, name, start=1)
                     for (kind, array), name in zip(fixtures_by_column, names, strict=True)],
     }
     with tempfile.TemporaryDirectory(prefix="arrow-typed-") as directory:
@@ -119,7 +177,14 @@ def verify(target):
         values = canonical(kind, array)
         if observed["values"] != values:
             raise ValueError(f"{target}/{kind}: Reader values differ")
-        if kind == "list_i8":
+        physical_source = array.indices if kind == "dictionary" else array
+        physical = ([False] * len(array) if kind in {"dense", "sparse", "ree"}
+                    else physical_source.is_null().to_pylist())
+        logical = [value.as_py() is None if kind in ENCODED_KINDS else not value.is_valid
+                   for value in array]
+        if observed["physical_nulls"] != physical or observed["logical_nulls"] != logical:
+            raise ValueError(f"{target}/{kind}: null masks differ")
+        if kind in NESTED_KINDS:
             continue
         buffers = [pa.py_buffer(bytes.fromhex(buffer)) if buffer is not None else None
                    for buffer in observed["built"]]
@@ -127,7 +192,8 @@ def verify(target):
         rebuilt.validate(full=True)
         if canonical(kind, rebuilt) != values:
             raise ValueError(f"{target}/{kind}: Builder buffer values differ")
-    print(f"{target}: PyArrow agrees on {len(fixtures_by_column)} columns", flush=True)
+    built = sum(kind not in NESTED_KINDS for kind, _ in fixtures_by_column)
+    print(f"{target}: PyArrow agrees on {len(fixtures_by_column)} Reader and {built} Builder columns", flush=True)
 
 
 if __name__ == "__main__":

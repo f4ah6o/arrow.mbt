@@ -35,8 +35,11 @@ pub struct ArrayData {
   children : ReadOnlyArray[ArrayData]
   dictionary : ArrayData?
 }
+pub fn ArrayData::is_logically_null(Self, Int64) -> Bool raise ArrowError
+pub fn ArrayData::is_physically_null(Self, Int64) -> Bool raise ArrowError
 pub fn ArrayData::new(DataType, Int64, offset? : Int64, validity? : Bitmap, buffers? : ReadOnlyArray[BufferView], children? : ReadOnlyArray[Self], dictionary? : Self) -> Self raise ArrowError
 pub fn ArrayData::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn ArrayData::validate_full(Self) -> Unit raise ArrowError
 pub fn ArrayData::validity_view(Self) -> ValidityBitmap?
 
 pub struct BinaryArray {
@@ -209,6 +212,7 @@ pub struct RecordBatch {
 pub fn RecordBatch::column(Self, Int32) -> ArrayData?
 pub fn RecordBatch::new(Schema, ReadOnlyArray[ArrayData], num_rows? : Int64) -> Self raise ArrowError
 pub fn RecordBatch::slice(Self, Int64, Int64) -> Self raise ArrowError
+pub fn RecordBatch::validate_full(Self) -> Unit raise ArrowError
 
 pub(all) enum Scalar {
   Boolean(Bool)
