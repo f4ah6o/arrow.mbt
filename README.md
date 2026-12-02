@@ -1,2 +1,25 @@
 # arrow.mbt
-Apache Arrow for MoonBit
+
+Apache Arrow for MoonBit.
+P0 では公式 Arrow IPC コーパスを使い、MoonArrow の読み取りと書き戻しを参照ベースラインとして測定する。
+正常系の互換性、クラッシュ回帰、将来バージョンの拒否は集計表を分けて掲載する。
+測定結果は [CONFORMANCE.md](CONFORMANCE.md)、P1 の設計に向けた評価は [ARCHITECTURE.md](ARCHITECTURE.md) を参照。
+
+## 互換性を再測定する
+
+MoonBit `1.0.0-rc1+3c0520448`、`moonrun`、Node.js `24.22.3`、Python 3.14、Git、Native ビルド用の C コンパイラを用意する。
+Linux の GitHub Actions は同じ MoonBit と Node.js を使用する。 [MoonBit のインストール手順](https://www.moonbitlang.com/download)
+
+```sh
+python3 -m venv .conformance/venv
+. .conformance/venv/bin/activate
+python -m pip install -r conformance/requirements.txt
+python -m unittest discover -s scripts
+python scripts/conformance.py --check
+```
+
+初回は固定リビジョンの Arrow 公式コーパスと MoonArrow を取得する。
+ランナーは入力の SHA-256 を照合し、4 ターゲットのケース別 JSON と Markdown を `.conformance/results/` に生成する。
+`--target wasm` のようにターゲットを指定すると、対応するケース別 JSON だけを生成する。
+`--check` は固定ベースラインとの一致を要求する。
+意図したベースライン更新では `--check` を外して再測定し、生成 JSON の差分を確認したうえで `conformance/baseline/` と `CONFORMANCE.md` を更新する。
