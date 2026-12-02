@@ -3,23 +3,29 @@
 
 import argparse
 from pathlib import Path
+import struct
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 
 from arrow_reference import PYARROW_VERSION
 from conformance import MOONC_VERSION, TARGETS, checked, health_check, invoke, written_payload
-from ipc_schema import wire_schema
+from ipc_schema import schema_tables, wire_schema
 from typed_array_reference import build_probe
 
 
-def verify_empty(payload):
-    with pa.ipc.open_stream(payload) as reader:
-        if reader.schema != pa.schema([("column", pa.string())]) or list(reader):
-            raise ValueError("unexpected schema-only IPC stream")
+READERS = {"stream": pa.ipc.open_stream, "file": pa.ipc.open_file}
+EOS = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 
 
-def verify_basic(payload):
+def verify_empty(payload, file_format):
+    with READERS[file_format](payload) as reader:
+        count = reader.num_record_batches if file_format == "file" else len(list(reader))
+        if reader.schema != pa.schema([("column", pa.string())]) or count:
+            raise ValueError(f"unexpected schema-only IPC {file_format}")
+
+
+def verify_basic(payload, file_format):
     fields = [
         pa.field("id", pa.int64(), nullable=False),
         pa.field("id", pa.uint64()),
@@ -42,10 +48,18 @@ def verify_basic(payload):
     ]
     schema = pa.schema(fields)
     slices = [(1, 9), (5, 5), (9, 10)]
-    with pa.ipc.open_stream(payload) as reader:
+    with READERS[file_format](payload) as reader:
         if not schema.equals(reader.schema, check_metadata=False):
             raise ValueError(f"unexpected writer schema: {reader.schema}")
-        for batch, (start, stop) in zip(reader, slices, strict=True):
+        if file_format == "file":
+            if reader.num_record_batches != len(slices):
+                raise ValueError("file footer changed the batch count")
+            # Seek in reverse order, including a zero-row batch in the middle.
+            batches = (reader.get_batch(i) for i in reversed(range(len(slices))))
+            slices = list(reversed(slices))
+        else:
+            batches = reader
+        for batch, (start, stop) in zip(batches, slices, strict=True):
             batch.validate(full=True)
             if batch.num_rows != stop - start:
                 raise ValueError("writer changed the batch row count")
@@ -61,28 +75,48 @@ def verify_basic(payload):
             for i, field in enumerate(fields)
         ],
     }
-    if wire_schema(payload, "stream") != expected_metadata:
+    if wire_schema(payload, file_format) != expected_metadata:
         raise ValueError("writer changed ordered schema or field metadata")
+    if file_format == "file":
+        (footer, _), _ = schema_tables(payload, "file")
+        if footer.metadata(footer.root(), 4) != [
+            [b"comment".hex(), b"example".hex()], [b"comment".hex(), ""],
+        ]:
+            raise ValueError("writer changed separate file footer metadata")
+
+
+def verify_framing(payload, file_format):
+    eos_end = len(payload)
+    if file_format == "file":
+        if not payload.startswith(b"ARROW1\0\0") or not payload.endswith(b"ARROW1"):
+            raise ValueError("invalid IPC file magic or padding")
+        footer_size, = struct.unpack_from("<i", payload, len(payload) - 10)
+        eos_end = len(payload) - 10 - footer_size
+    if payload[eos_end - len(EOS):eos_end] != EOS:
+        raise ValueError("invalid or missing IPC end marker")
 
 
 def verify(target):
     with TemporaryDirectory(prefix="arrow-ipc-writer-") as temp:
         command = build_probe(Path(temp), target, name="ipc")
         health_check(command)
-        for name, validator in [("basic", verify_basic), ("empty", verify_empty)]:
-            response = invoke(command, "write", name)
-            if response["kind"] != "ok":
-                raise ValueError(f"{target}: could not build {name} fixture: {response}")
-            payload = written_payload(response)
-            if not payload.endswith(b"\xff\xff\xff\xff\x00\x00\x00\x00"):
-                raise ValueError(f"{target}: invalid or missing IPC end marker")
-            validator(payload)
-        for name in ("absent-schema-value", "absent-field-value"):
+        for file_format, prefix in [("stream", ""), ("file", "file-")]:
+            for name, validator in [("basic", verify_basic), ("empty", verify_empty)]:
+                response = invoke(command, "write", prefix + name)
+                if response["kind"] != "ok":
+                    raise ValueError(f"{target}: could not build {prefix}{name} fixture: {response}")
+                payload = written_payload(response)
+                verify_framing(payload, file_format)
+                validator(payload, file_format)
+        for name in (
+            "absent-schema-value", "absent-field-value",
+            "file-absent-schema-value", "file-absent-field-value", "file-absent-footer-value",
+        ):
             response = invoke(command, "write", name)
             if response != {"kind": "unsupported", "stage": "write",
-                            "reason": "IPC Stream writer requires metadata values"}:
+                            "reason": "IPC writer requires metadata values"}:
                 raise ValueError(f"{target}: missing metadata value was not rejected: {response}")
-    print(f"{target}: PyArrow validated IPC writer schema, batches and values")
+    print(f"{target}: PyArrow validated Stream and File writer schema, batches and values")
 
 
 if __name__ == "__main__":

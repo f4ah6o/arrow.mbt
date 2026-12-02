@@ -25,7 +25,7 @@ test "stream writer rejects metadata with an absent value" {
       ignore(@ipc.write_stream(schema, []))
       false
     } catch {
-      Unsupported("IPC Stream writer requires metadata values") => true
+      Unsupported("IPC writer requires metadata values") => true
       _ => false
     }
     assert_true(rejected)
@@ -79,4 +79,31 @@ test "stream writer rejects out-of-policy record batch lengths" {
     _ => false
   }
   assert_true(limited)
+}
+
+///|
+test "file writer retains footer metadata and indexes zero-column batches" {
+  let schema = @arrow.Schema::new([], metadata=[
+    { key: b"schema", value: Some(b"meta"), },
+  ])
+  let metadata : ReadOnlyArray[@arrow.KeyValue] = [
+    { key: b"separate", value: Some(b"file"), },
+    { key: b"separate", value: Some(b""), },
+  ]
+  let data = @ipc.write_file(
+    schema,
+    [
+      @arrow.RecordBatch::new(schema, [], num_rows=3L),
+      @arrow.RecordBatch::new(schema, []),
+      @arrow.RecordBatch::new(schema, [], num_rows=2L),
+    ],
+    metadata~,
+  )
+  let reader = @ipc.FileReader::new(@arrow.Buffer::new(data).view())
+  assert_true(reader.schema == schema)
+  assert_true(reader.metadata == metadata)
+  assert_eq(reader.num_batches(), 3)
+  assert_eq(reader.get_batch(2).num_rows, 2L)
+  assert_eq(reader.get_batch(0).num_rows, 3L)
+  assert_eq(reader.get_batch(1).num_rows, 0L)
 }

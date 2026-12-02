@@ -12,9 +12,26 @@ fn writer_column(
 
 ///|
 fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
+  let (file, name) = match name {
+    "file-basic" => (true, "basic")
+    "file-empty" => (true, "empty")
+    "file-absent-schema-value" => (true, "absent-schema-value")
+    "file-absent-field-value" => (true, "absent-field-value")
+    "file-absent-footer-value" => (true, "absent-footer-value")
+    _ => (false, name)
+  }
+  if name == "absent-footer-value" {
+    return @ipc.write_file(@arrow.Schema::new([]), [], metadata=[
+      { key: b"k", value: None, },
+    ])
+  }
   if name == "empty" {
     let schema = @arrow.Schema::new([@arrow.Field::new("column", Utf8)])
-    return @ipc.write_stream(schema, [])
+    return if file {
+      @ipc.write_file(schema, [])
+    } else {
+      @ipc.write_stream(schema, [])
+    }
   }
   if name == "absent-schema-value" || name == "absent-field-value" {
     let entries : ReadOnlyArray[@arrow.KeyValue] = [{ key: b"k", value: None, }]
@@ -23,7 +40,11 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     } else {
       @arrow.Schema::new([@arrow.Field::new("column", Utf8, metadata=entries)])
     }
-    return @ipc.write_stream(schema, [])
+    return if file {
+      @ipc.write_file(schema, [])
+    } else {
+      @ipc.write_stream(schema, [])
+    }
   }
   if name != "basic" {
     raise @arrow.Invalid("unknown writer fixture")
@@ -136,11 +157,19 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     writer_column(Null, ReadOnlyArray::makei(10, _ => None)),
   ]
   let batch = @arrow.RecordBatch::new(schema, columns)
-  @ipc.write_stream(schema, [
+  let batches : ReadOnlyArray[@arrow.RecordBatch] = [
     batch.slice(1L, 8L),
     batch.slice(5L, 0L),
     batch.slice(9L, 1L),
-  ])
+  ]
+  if file {
+    @ipc.write_file(schema, batches, metadata=[
+      { key: b"comment", value: Some(b"example"), },
+      { key: b"comment", value: Some(b""), },
+    ])
+  } else {
+    @ipc.write_stream(schema, batches)
+  }
 }
 
 ///|

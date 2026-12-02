@@ -19,12 +19,13 @@ moon test --target all
 `f4ah6o/arrow/ipc` の `read_stream` と `read_file` は IPC のバイト列からスキーマとバッチを返す。
 順次取得には `StreamReader`、バッチ番号での取得には `FileReader` を使える。 [製品 IPC の測定結果](IPC_READER_CONFORMANCE.md) [Reader の設計](ARCHITECTURE.md#arrow-004-の-ipc-reader)
 
-## IPC Stream を書き出す
+## IPC Stream と File を書き出す
 
-`f4ah6o/arrow/ipc` の `write_stream(schema, batches)` は、非圧縮の IPC V5 Stream をバイト列として返す。
+`f4ah6o/arrow/ipc` の `write_stream(schema, batches)` と `write_file(schema, batches)` は、非圧縮の IPC V5 を各形式のバイト列として返す。
 Null、Boolean、8〜64 bit の符号付き・符号なし整数、Binary、Utf8、LargeBinary、LargeUtf8 に対応する。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
-File、圧縮、辞書、その他の型は、この段階の Writer の対象外。 [Writer の設計と次の段階](ARCHITECTURE.md#arrow-005-の-ipc-stream-writer)
+File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
+圧縮、辞書、その他の型は、この段階の Writer の対象外。 [File Writer の設計と次の段階](ARCHITECTURE.md#arrow-006-の-ipc-file-writer)
 
 ## 互換性を再測定する
 

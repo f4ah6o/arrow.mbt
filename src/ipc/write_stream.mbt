@@ -120,7 +120,7 @@ fn WriteBatch::column(
     }
     Binary | Utf8 => self.variable(column, 4)
     LargeBinary | LargeUtf8 => self.variable(column, 8)
-    _ => raise @arrow.Unsupported("IPC Stream writer type")
+    _ => raise @arrow.Unsupported("IPC writer type")
   }
 }
 
@@ -178,27 +178,31 @@ fn WireBytes::write_frame(
 }
 
 ///|
-/// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
-/// Supports Null, Boolean, integer, Binary, Utf8 and their large variants.
-/// Schema and field metadata require explicit values; empty values are valid.
-/// The stream is limited to 64 MiB and the default reader's schema/batch limits.
-pub fn write_stream(
+priv struct WrittenBlock {
+  offset : Int64
+  metadata_size : Int64
+  body_size : Int64
+}
+
+///|
+fn WireBytes::write_batches(
+  output : WireBytes,
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
-) -> Bytes raise @arrow.ArrowError {
-  let limits = ReadLimits::default()
+  limits : ReadLimits,
+) -> Array[WrittenBlock] raise @arrow.ArrowError {
   if batches.length() >= limits.max_messages {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
-  let output = WireBytes::new(64 * 1024 * 1024)
   let schema_message = WireBytes::new(limits.max_metadata_bytes)
   let message = schema_message.write_message(1L, 0L)
   let encoded_schema = schema_message.write_schema(schema, limits)
   schema_message.link(message.slots[2], encoded_schema)
   output.write_frame(schema_message)
+  let blocks = []
   for batch in batches {
     if batch.schema != schema {
-      raise @arrow.Invalid("IPC writer batch schema differs from its stream")
+      raise @arrow.Invalid("IPC writer batch schema differs from its container")
     }
     let rows = batch.num_rows
     if rows > limits.max_rows ||
@@ -215,16 +219,41 @@ pub fn write_stream(
       data.column(column)
     }
     let metadata = WireBytes::new(limits.max_metadata_bytes)
-    let message = metadata.write_message(
-      3L,
-      data.body.bytes.length().to_int64(),
-    )
+    let body_size = data.body.bytes.length().to_int64()
+    let message = metadata.write_message(3L, body_size)
     let encoded = metadata.write_record_batch(data, rows)
     metadata.link(message.slots[2], encoded)
+    let offset = output.bytes.length().to_int64()
     output.write_frame(metadata)
+    let metadata_size = output.bytes.length().to_int64() - offset
     output.append_wire(data.body)
+    blocks.push({ offset, metadata_size, body_size, })
   }
-  output.number(4, -1L)
-  output.number(4, 0L)
+  blocks
+}
+
+///|
+fn WireBytes::write_eos(self : WireBytes) -> Unit raise @arrow.ArrowError {
+  self.number(4, -1L)
+  self.number(4, 0L)
+}
+
+///|
+fn new_ipc_output() -> WireBytes {
+  WireBytes::new(64 * 1024 * 1024)
+}
+
+///|
+/// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
+/// Supports Null, Boolean, integer, Binary, Utf8 and their large variants.
+/// Schema and field metadata require explicit values; empty values are valid.
+/// The stream is limited to 64 MiB and the default reader's schema/batch limits.
+pub fn write_stream(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+) -> Bytes raise @arrow.ArrowError {
+  let output = new_ipc_output()
+  ignore(output.write_batches(schema, batches, ReadLimits::default()))
+  output.write_eos()
   Bytes::from_array(output.bytes[:])
 }

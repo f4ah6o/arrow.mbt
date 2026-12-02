@@ -1,0 +1,51 @@
+///|
+fn WireBytes::write_footer(
+  self : WireBytes,
+  schema : @arrow.Schema,
+  blocks : Array[WrittenBlock],
+  metadata : ReadOnlyArray[@arrow.KeyValue],
+  limits : ReadLimits,
+) -> Unit raise @arrow.ArrowError {
+  ignore(self.reserve(4))
+  let footer = self.table([2, 4, 0, 4, if metadata.is_empty() { 0 } else { 4 }])
+  self.link(0, footer.pos)
+  self.put(footer.slots[0], 2, 4L) // V5
+  let schema_pos = self.write_schema(schema, limits)
+  self.link(footer.slots[1], schema_pos)
+  let vector = self.vector(blocks.length(), 24, 8)
+  self.link(footer.slots[3], vector)
+  for index, block in blocks {
+    let pos = vector + 4 + index * 24
+    self.put(pos, 8, block.offset)
+    self.put(pos + 8, 4, block.metadata_size)
+    self.put(pos + 16, 8, block.body_size)
+  }
+  if !metadata.is_empty() {
+    let metadata_pos = self.write_metadata(metadata, limits.max_fields)
+    self.link(footer.slots[4], metadata_pos)
+  }
+  self.align(8)
+}
+
+///|
+/// Encodes a non-compressed IPC V5 File with footer-indexed record batches.
+/// Supports the same basic column types and limits as `write_stream`.
+/// File footer metadata is separate from schema and field metadata; all require
+/// explicit values, which may be empty.
+pub fn write_file(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+  metadata~ : ReadOnlyArray[@arrow.KeyValue] = [],
+) -> Bytes raise @arrow.ArrowError {
+  let limits = ReadLimits::default()
+  let output = new_ipc_output()
+  output.append(b"ARROW1\x00\x00"[:])
+  let blocks = output.write_batches(schema, batches, limits)
+  output.write_eos()
+  let footer = WireBytes::new(limits.max_metadata_bytes)
+  footer.write_footer(schema, blocks, metadata, limits)
+  output.append_wire(footer)
+  output.number(4, footer.bytes.length().to_int64())
+  output.append(b"ARROW1"[:])
+  Bytes::from_array(output.bytes[:])
+}

@@ -10,6 +10,8 @@ pub fn read_file(Bytes, limits? : ReadLimits) -> IpcData raise @arrow.ArrowError
 
 pub fn read_stream(Bytes, limits? : ReadLimits) -> IpcData raise @arrow.ArrowError
 
+pub fn write_file(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch], metadata? : ReadOnlyArray[@arrow.KeyValue]) -> Bytes raise @arrow.ArrowError
+
 pub fn write_stream(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch]) -> Bytes raise @arrow.ArrowError
 
 // Errors

@@ -22,7 +22,7 @@ fn write_type_tag(kind : @arrow.DataType) -> Int64 raise @arrow.ArrowError {
     Boolean => 6L
     LargeBinary => 19L
     LargeUtf8 => 20L
-    _ => raise @arrow.Unsupported("IPC Stream writer type")
+    _ => raise @arrow.Unsupported("IPC writer type")
   }
 }
 
@@ -38,7 +38,7 @@ fn WireBytes::write_metadata(
   let vector = self.vector(entries.length(), 4, 4)
   for index, entry in entries {
     guard entry.value is Some(bytes) else {
-      raise @arrow.Unsupported("IPC Stream writer requires metadata values")
+      raise @arrow.Unsupported("IPC writer requires metadata values")
     }
     let table = self.table([4, 4])
     self.link(vector + 4 + 4 * index, table.pos)
