@@ -149,11 +149,11 @@ def legacy_interval_column(batch, index, layout):
     ]
 
 
-def column_values(batch, index):
+def column_values(batch, index, scalar_reader=scalar_value):
     layout = LEGACY_INTERVALS.get(str(batch.schema.field(index).type))
     if layout is not None:
         return legacy_interval_column(batch, index, layout)
-    return [scalar_value(value) for value in batch.column(index)]
+    return [scalar_reader(value) for value in batch.column(index)]
 
 
 def validate_legacy_column(column, rule):
@@ -193,12 +193,12 @@ def validate_batch(batch, legacy):
     return waived
 
 
-def reference(payload, file_format, legacy=None):
+def reference(payload, file_format, legacy=None, *, scalar_reader=scalar_value, field_reader=field_descriptor):
     wire = wire_schema(payload, file_format)
     open_ipc = pa.ipc.open_file if file_format == "file" else pa.ipc.open_stream
     with open_ipc(payload) as reader:
         schema = {
-            "fields": [field_descriptor(field, raw)
+            "fields": [field_reader(field, raw)
                        for field, raw in zip(reader.schema, wire["fields"], strict=True)],
             "metadata": wire["metadata"],
         }
@@ -212,7 +212,7 @@ def reference(payload, file_format, legacy=None):
             waived.update(validate_batch(batch, legacy))
             batches.append({
                 "rows": batch.num_rows,
-                "columns": [column_values(batch, index) for index in range(batch.num_columns)],
+                "columns": [column_values(batch, index, scalar_reader) for index in range(batch.num_columns)],
             })
     if legacy and waived != set(legacy):
         raise ValueError(f"unused legacy validation columns: {sorted(set(legacy) - waived)}")

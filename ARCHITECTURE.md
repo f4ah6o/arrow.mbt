@@ -163,3 +163,27 @@ Date64 は日単位の整合性を、Time は時刻単位に応じた一日内�
 
 現在の PyArrow 差分検証は、PyArrow の生バッファを読み取って値と NULL 判定を照合し、その値を使った Builder の出力も PyArrow で再検証する。
 今後は独立した論理値から直接 Builder を駆動し、Reader から独立した比較経路を追加する。
+
+## ARROW-004 の IPC Reader
+
+`f4ah6o/arrow/ipc` は IPC メッセージのフレーミング、FlatBuffers のメタデータ、フィールドノードと物理バッファの順に読み取る。
+`StreamReader` は入力ビューを順次読み取り、`FileReader` はフッターの Block からバッチにアクセスする。
+どちらも非圧縮の値バッファと妥当性ビットマップを入力の `BufferView` から切り出し、そのまま既存の `ArrayData` に渡す。
+Reader は物理レイアウトを確認する。論理値と NULL を許さないフィールドの制約は、`RecordBatch::validate_full` で検証できる。
+
+`mizchi/flatbuffers` の Reader API を確認した。
+`ByteBuffer::from_bytes` が `Bytes` を `FixedArray` に変換し、低水準の読み取り API はその配列を直接参照する。
+今回は、範囲とサイズを検証しながら共有ビューを辿れるよう、IPC が使用する FlatBuffers の操作を小さな内部パーサーとして実装した。
+スキーマのフィールド名、メタデータのキーと値は、Core の所有型に変換する。
+列の値バッファは入力のバイト列を保持する。 [mizchi/flatbuffers の評価対象](https://github.com/mizchi/flatbuffers.mbt/blob/729a3936ebaa3a74acc8228787889acc89837c4a/flatbuffers.mbt) [Arrow IPC の仕様](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc)
+
+IPC V4 と V5 のメタデータ、旧式の長さプレフィックス、継続マーカー、EOS に対応する。
+Stream の辞書は定義および辞書全体の置換を扱い、すでに返したバッチは元の辞書を保持する。
+圧縮、非リトルエンディアン、辞書デルタ、辞書値内の辞書、妥当性ビットマップを持つ V4 Union、メッセージ固有のメタデータは `Unsupported` とする。
+辞書データより前に現れるゼロ行の辞書列も `Unsupported` とする。
+File のフッターメタデータは `FileReader.metadata` に保持する。
+Reader はスキーマの深さとフィールド数、メッセージ数、メタデータと body のサイズ、バッチの行数と値数に上限を設ける。
+
+製品のコーパス検証はスキーマと論理値を PyArrow と照合し、固定された旧形式の日時と Decimal では保存された整数値を比較する。
+プローブは全列で入力とのバッファ共有を確認する。
+MoonArrow の参照ベースラインは別のテストと結果ファイルで管理する。 [製品 IPC Reader の測定結果](IPC_READER_CONFORMANCE.md)
