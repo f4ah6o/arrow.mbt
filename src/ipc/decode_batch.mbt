@@ -52,6 +52,18 @@ fn data_buffer_count(kind : @arrow.DataType) -> Int32 {
 }
 
 ///|
+fn empty_array(
+  kind : @arrow.DataType,
+  empty : @arrow.BufferView,
+) -> @arrow.ArrayData raise @arrow.ArrowError {
+  let buffers = ReadOnlyArray::makei(data_buffer_count(kind), _ => empty)
+  let children = kind
+    .children()
+    .map(field => empty_array(field.data_type, empty))
+  @arrow.ArrayData::new(kind, 0L, buffers~, children~)
+}
+
+///|
 fn BatchDecoder::validity(
   self : BatchDecoder,
   kind : @arrow.DataType,
@@ -133,11 +145,10 @@ fn BatchDecoder::column(
     Some(id) =>
       match self.dictionaries.get(id) {
         Some(values) => Some(values)
-        None if length == 0L =>
-          // A zero-row dictionary column can precede its first dictionary.
-          raise @arrow.Unsupported(
-            "empty IPC dictionary column before dictionary data",
-          )
+        None if null_count == length && kind is Dictionary(_, values, _) =>
+          // There are no indices to resolve. Do not populate the dictionary
+          // map: a later DictionaryBatch is the first actual definition.
+          Some(empty_array(values, self.frame.body.slice(0, 0)))
         None => raise @arrow.Invalid("missing IPC dictionary batch")
       }
   }

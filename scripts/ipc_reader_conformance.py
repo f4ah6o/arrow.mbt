@@ -93,6 +93,46 @@ def smoke_product(command):
     if measured["status"] != "PASS":
         raise ValueError(f"dictionary replacement smoke test failed: {measured}")
 
+    smoke_dictionary_before_definition(command)
+
+
+def smoke_dictionary_before_definition(command):
+    value_type = pa.list_(pa.string())
+    dtype = pa.dictionary(pa.int8(), value_type)
+    schema = pa.schema([pa.field("dictionary", dtype)])
+
+    def batch(indices, values):
+        column = pa.DictionaryArray.from_arrays(pa.array(indices, type=pa.int8()),
+                                                pa.array(values, type=value_type))
+        return pa.RecordBatch.from_arrays([column], schema=schema)
+
+    for initial_indices in ([], [None, None]):
+        payload = ipc_bytes(schema, [batch(initial_indices, []), batch([0], [["later"]])], "stream")
+        expected = reference(payload, "stream", scalar_reader=value_model, field_reader=field_model)
+        messages = list(pa.ipc.MessageReader.open_stream(payload))
+        if [message.type for message in messages] != [
+            "schema", "dictionary", "record batch", "dictionary", "record batch",
+        ]:
+            raise ValueError("unexpected pre-definition dictionary test layout")
+        # A record batch with no live keys needs no dictionary definition.
+        payload = b"".join(message.serialize().to_pybytes() for message in [messages[0], *messages[2:]])
+        measured = classify_read("compare", invoke(command, "read", "stream", payload), expected)
+        if measured["status"] != "PASS":
+            raise ValueError(f"dictionary-before-definition smoke test failed: {measured}")
+        validated = invoke(command, "regression", "stream", payload)
+        if validated["kind"] != "ok":
+            raise ValueError(f"dictionary-before-definition full validation failed: {validated}")
+
+    payload = ipc_bytes(schema, [batch([0], [["defined"]])], "stream")
+    messages = list(pa.ipc.MessageReader.open_stream(payload))
+    payload = b"".join(message.serialize().to_pybytes() for message in messages
+                       if message.type != "dictionary")
+    rejected = invoke(command, "regression", "stream", payload)
+    if (rejected["kind"], rejected.get("stage"), rejected.get("reason")) != (
+        "invalid", "decode", "missing IPC dictionary batch",
+    ):
+        raise ValueError(f"live dictionary key without a definition was not rejected: {rejected}")
+
 
 def measure(target, inputs):
     with TemporaryDirectory(prefix="arrow-ipc-reader-") as temp:
