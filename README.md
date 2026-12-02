@@ -1,7 +1,8 @@
 # arrow.mbt
 
 Apache Arrow for MoonBit.
-P0 では公式 Arrow IPC コーパスを使い、MoonArrow の読み取りと書き戻しを測定する。
+P0 では公式 Arrow IPC コーパスを使い、MoonArrow の読み取りと書き戻しを参照ベースラインとして測定する。
+正常系の互換性、クラッシュ回帰、将来バージョンの拒否は集計表を分けて掲載する。
 測定結果は [CONFORMANCE.md](CONFORMANCE.md)、P1 の設計に向けた評価は [ARCHITECTURE.md](ARCHITECTURE.md) を参照。
 
 ## 互換性を再測定する

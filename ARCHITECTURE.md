@@ -3,14 +3,29 @@
 ## P0 の測定範囲
 
 MoonArrow の固定リビジョンを `native`、`js`、`wasm`、`wasm-gc` で測定した。
-各ターゲットの正常系 182 件は PASS 65 件、FAIL 3 件、UNSUPPORTED 114 件だった。
-クラッシュ回帰 137 件と、将来のメタデータバージョンを拒否する 1 件はすべて PASS だった。
-書き戻しは File 31 件と Stream 34 件が PyArrow で再読込でき、型と値が元の入力と一致した。 [ケース別の結果](conformance/baseline/) [集計](CONFORMANCE.md)
+各ターゲットの正常系 182 件は PASS 67 件、FAIL 1 件、UNSUPPORTED 114 件だった。
+書き戻しは File 33 件と Stream 34 件が PyArrow の厳密検証を通過し、型と値が元の入力と一致した。
+クラッシュ回帰 137 件は Invalid 100 件、Unsupported 36 件、LimitExceeded 1 件だった。
+将来のメタデータバージョンを拒否するケースは、4 ターゲットとも期待した拒否を返した。 [ケース別の結果](conformance/baseline/) [集計](CONFORMANCE.md)
 
-FAIL の 1 件は、旧 Stream のゼロ行バッチを短いオフセットバッファとして拒否したケースである。
-残る 2 件は、File の Map 子フィールド名を MoonArrow が `some_entries` として保持し、PyArrow が `entries` に揃えたケースである。
-Arrow の Map 定義は子フィールド名を強制していない。
-P1 では、名前の保持と参照実装が採用する正規化の扱いを決めたうえで、その選択をケース別の期待値に反映する。 [Arrow の Schema.fbs](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/format/Schema.fbs#L121-L155) [PyArrow が利用する C++ IPC 実装](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/cpp/src/arrow/ipc/metadata_internal.cc#L381-L408)
+残る FAIL は、旧 Stream のゼロ行バッチを短いオフセットバッファとして拒否したケースである。
+Map の 2 件は、IPC に記録した子フィールド名を直接読み取ることで比較できた。
+PyArrow は Map の子フィールド名を正規化し、Arrow の Map 定義はその名前を強制しない。
+比較器は Map を含むすべてのフィールドで IPC に記録された名前を照合する。 [Arrow の Schema.fbs](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/format/Schema.fbs#L121-L155) [PyArrow が利用する C++ IPC 実装](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/cpp/src/arrow/ipc/metadata_internal.cc#L381-L408)
+
+## 互換性テストの計画
+
+P1 以降の CI は MoonArrow の参照ベースラインと `f4ah6o/arrow` の製品実装を別々に実行し、製品実装の互換性を独立して検証する。
+検証経路は以下の 3 つとする。
+
+| 経路 | 比較内容 |
+| --- | --- |
+| 公式 IPC → MoonBit Reader → 値比較 | PyArrow を参照し、スキーマ、バッチ境界、値を照合する。 |
+| 独立した論理データ → MoonBit Writer → PyArrow 比較 | Reader を経由せずに期待する列とバッチを構築し、Writer 出力を厳密検証する。Writer 互換性はこの経路で独立して判定する。 |
+| 公式 IPC → MoonBit Reader → MoonBit Writer → PyArrow 比較 | File と Stream の書き戻しを検証する。Reader の結果に依存するため、独立した Writer 検証と併用する。 |
+
+旧フィクスチャの値検証例外は Reader の参照入力にだけ適用する。
+マニフェストが対象列と検証項目を指定し、Writer の出力は PyArrow で厳密に検証する。
 
 ## フレーミング
 
@@ -46,13 +61,29 @@ body と各バッファの抽出は所有バイト列を作るため、入力バ
 arrow-rs の `Buffer` は参照カウントで保持するメモリをスライス間で共有する。
 Arrow JS の `Data` は型付き配列の `subarray` でバッファを共有する。
 Arrow JS は 64 ビット整数に `BigInt64Array` と `BigUint64Array` を、Decimal に `Uint32Array` を使う。
-P1 では、所有者と範囲を持つ共有バッファを基礎に、値、妥当性ビットマップ、オフセット、子列を型に応じて組み合わせる。
+P1 は最初から共有バッファを前提とする。
 日時は単位と整数値を保持し、Decimal は精度、スケール、固定幅の整数表現を保持する。 [Arrow の物理レイアウト](https://arrow.apache.org/docs/format/Columnar.html#physical-memory-layout) [arrow-rs の Buffer](https://github.com/apache/arrow-rs/blob/2d598d23ac2dc0177d7ff014394933403967e13e/arrow-buffer/src/buffer/immutable.rs) [Arrow JS の Data](https://github.com/apache/arrow-js/blob/7a34e6812fba49fb732b78cc7aefbb0d2d38b274/src/data.ts) [Arrow JS の型](https://github.com/apache/arrow-js/blob/7a34e6812fba49fb732b78cc7aefbb0d2d38b274/src/type.ts)
+
+| 構成要素 | 責務 |
+| --- | --- |
+| `Buffer` | 共有可能なバイトバッファを所有する。 |
+| `BufferView` | `offset` と `length` で元バッファの一部を参照する。 |
+| `ValidityBitmap` | 妥当性を表すビット列を部分参照する。 |
+| `ArrayData` | Arrow の物理レイアウトに従い、値、オフセット、妥当性、子列のバッファを組み合わせる。 |
+| `Array` | `ArrayData` に対する型付きの列アクセスを提供する。 |
+| `RecordBatch` | スキーマと列の集合を保持する。 |
+| IPC | メモリモデルから分離し、フレームと列バッファを相互変換する。 |
+| FlatBuffers | 対応ターゲットと検証機能を確認し、既存ライブラリの利用可能性を評価する。 |
+| Compute | Core と IPC から分離する。 |
 
 ## ホストとの境界
 
 P0 の製品モジュールは `src/` をソースとし、プローブと外部依存は `conformance/` に置く。
 PyArrow との比較では 64 ビット整数、Decimal、日時の整数値を文字列として運び、浮動小数点は NaN を同値としたうえでビット表現を照合する。
+スキーマと各フィールドのカスタムメタデータは、IPC の FlatBuffers を直接読み、順序、重複キー、空文字列、未設定の値を区別する。
+File は先頭メッセージとフッターのフィールド名とメタデータを照合する。
+メッセージとフッター自体のカスタムメタデータはこの照合の対象外とする。
+PyArrow が拒否する未設定値の保持は、合成フィクスチャで Reader の結果と Writer の IPC を直接検証する。
 旧 Interval の値は、PyArrow の Python 配列 API が型を公開していないため、検証済みのバッチから Arrow C Data Interface を通して読み出す。
 P1 の Core はバイト列と列バッファを受け取り、ファイル、プロセス、Node.js、C Data Interface の接続はホスト側で扱う。
 MoonArrow のコードを転用する場合は、元の著作権表示と MIT ライセンス文を保持する。 [Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html) [MoonArrow のライセンス](https://github.com/buildliming/MoonArrow/blob/8def3b84b78558d9a29ea46f318819f95252fac4/LICENSE)

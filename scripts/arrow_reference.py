@@ -8,18 +8,17 @@ import struct
 import pyarrow as pa
 from pyarrow import types as at
 
+from ipc_schema import schema_tables, wire_schema
+
 PYARROW_VERSION = "26.0.1"
 LEGACY_ERRORS = {
     "date64-not-whole-days": r"date64\[ms\] -?\d+ does not represent a whole number of days",
-    "decimal-outside-precision": r"Decimal value -?\d+ does not fit in precision of decimal",
+    "decimal-outside-precision": r"Decimal value -?\d+ does not fit in precision of decimal(?:32|64|128|256)\(\d+, -?\d+\)",
+    "time-end-of-day": r"time(?:32|64)\[(?:s|ms|us|ns)\] \d+ is not within the acceptable range of .+",
 }
 # PyArrow validates these old C++ interval types but has no Python array wrapper.
 LEGACY_INTERVALS = {"month_interval": "=i", "day_time_interval": "=ii"}
 FLOAT_LAYOUTS = {16: ("<e", "<H"), 32: ("<f", "<I"), 64: ("<d", "<Q")}
-
-
-def metadata(items):
-    return sorted([key.hex(), value.hex()] for key, value in (items or {}).items())
 
 
 def type_descriptor(data_type):
@@ -59,18 +58,19 @@ def type_descriptor(data_type):
     return str(data_type)
 
 
-def field_descriptor(field):
+def field_descriptor(field, wire):
     child_type = field.type
     if at.is_dictionary(child_type):
         child_type = child_type.value_type
     if isinstance(child_type, pa.BaseExtensionType):
         child_type = child_type.storage_type
     return {
-        "name": field.name,
+        "name": wire["name"],
         "type": type_descriptor(field.type),
         "nullable": field.nullable,
-        "metadata": metadata(field.metadata),
-        "children": [field_descriptor(child_type.field(i)) for i in range(child_type.num_fields)],
+        "metadata": wire["metadata"],
+        "children": [field_descriptor(child_type.field(i), child)
+                     for i, child in zip(range(child_type.num_fields), wire["children"], strict=True)],
     }
 
 
@@ -156,30 +156,66 @@ def column_values(batch, index):
     return [scalar_value(value) for value in batch.column(index)]
 
 
-def reference(payload, file_format, legacy=None):
+def validate_legacy_column(column, rule):
+    data_type = column.type
+    if rule == "date64-not-whole-days" and at.is_date64(data_type):
+        column.view(pa.int64()).validate(full=True)
+        return True
+    if rule == "decimal-outside-precision" and at.is_decimal(data_type):
+        column.view(pa.binary(data_type.byte_width)).validate(full=True)
+        return True
+    if rule == "time-end-of-day" and at.is_time(data_type):
+        # These legacy fixtures contain exactly the upper endpoint, 24:00:00.
+        # Keep rejecting negatives and values beyond it in the very same column.
+        integers = column.view(pa.int32() if at.is_time32(data_type) else pa.int64())
+        integers.validate(full=True)
+        units = {"s": 1, "ms": 1000, "us": 1000000, "ns": 1000000000}
+        end = 86400 * units[data_type.unit]
+        return all(value is None or 0 <= value <= end for value in integers.to_pylist())
+    return False
 
+
+def validate_batch(batch, legacy):
+    if not legacy:
+        batch.validate(full=True)
+        return set()
+    batch.validate(full=False)
+    waived = set()
+    for index, column in enumerate(batch.columns):
+        try:
+            column.validate(full=True)
+        except pa.ArrowInvalid as error:
+            rule = legacy.get(index)
+            if (rule is None or not re.fullmatch(LEGACY_ERRORS[rule], str(error))
+                    or not validate_legacy_column(column, rule)):
+                raise pa.ArrowInvalid(f"column {index}: {error}") from error
+            waived.add(index)
+    return waived
+
+
+def reference(payload, file_format, legacy=None):
+    wire = wire_schema(payload, file_format)
     open_ipc = pa.ipc.open_file if file_format == "file" else pa.ipc.open_stream
     with open_ipc(payload) as reader:
         schema = {
-            "fields": [field_descriptor(field) for field in reader.schema],
-            "metadata": metadata(reader.schema.metadata),
+            "fields": [field_descriptor(field, raw)
+                       for field, raw in zip(reader.schema, wire["fields"], strict=True)],
+            "metadata": wire["metadata"],
         }
         batches = []
+        waived = set()
         if file_format == "file":
             source = (reader.get_batch(i) for i in range(reader.num_record_batches))
         else:
             source = reader
         for batch in source:
-            try:
-                batch.validate(full=True)
-            except pa.ArrowInvalid as error:
-                if legacy is None or not re.search(LEGACY_ERRORS[legacy], str(error)):
-                    raise
-                batch.validate(full=False)
+            waived.update(validate_batch(batch, legacy))
             batches.append({
                 "rows": batch.num_rows,
                 "columns": [column_values(batch, index) for index in range(batch.num_columns)],
             })
+    if legacy and waived != set(legacy):
+        raise ValueError(f"unused legacy validation columns: {sorted(set(legacy) - waived)}")
     return {"schema": schema, "batches": batches}
 
 
@@ -216,5 +252,46 @@ def smoke_inputs():
                 "id": f"smoke/{file_format}/{name}",
                 "format": file_format,
                 "expectation": "compare",
-                "legacy_validation": "",
             }, payload, reference(payload, file_format)
+        for name, make_payload in (("map-names", map_smoke_payload),
+                                   ("ordered-metadata", metadata_smoke_payload)):
+            payload = make_payload(file_format)
+            yield {
+                "id": f"smoke/{file_format}/{name}",
+                "format": file_format,
+                "expectation": "compare",
+            }, payload, reference(payload, file_format)
+
+
+def map_smoke_payload(file_format):
+    map_type = pa.map_(pa.field("map_key", pa.int32(), nullable=False),
+                       pa.field("map_value", pa.string()))
+    schema = pa.schema([pa.field("map", map_type), pa.field("plain", pa.int32())])
+    batch = pa.RecordBatch.from_arrays([
+        pa.array([[(1, "x")], None], type=map_type),
+        pa.array([1, 2], type=pa.int32()),
+    ], schema=schema)
+    payload = ipc_bytes(schema, [batch], file_format)
+    # PyArrow always emits "entries". The equal-length replacement preserves IPC offsets.
+    return payload.replace(b"entries\x00", b"members\x00")
+
+
+def metadata_smoke_payload(file_format):
+    metadata = pa.KeyValueMetadata([(b"dup", b"first"), (b"dup", b""), (b"", b"empty-key")])
+    schema = pa.schema([pa.field("field", pa.int32(), metadata=metadata)], metadata=metadata)
+    return ipc_bytes(schema, [], file_format)
+
+
+def missing_metadata_smoke(file_format):
+    schema = pa.schema([pa.field("field", pa.int32())], metadata={b"missing": b""})
+    original = ipc_bytes(schema, [], file_format)
+    expected = reference(original, file_format)
+    expected["schema"]["metadata"][0][1] = None
+
+    # This schema has a single KeyValue table. Clear its value's vtable slot.
+    payload = bytearray(original)
+    for buf, schema in schema_tables(payload, file_format):
+        pair, = buf.vector(schema, 2)
+        vtable = pair - buf.unpack("<i", pair)
+        struct.pack_into("<H", buf.data, vtable + 6, 0)
+    return bytes(payload), expected
