@@ -31,13 +31,14 @@ ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の
 `f4ah6o/arrow/ipc` の `write_stream(schema, batches)` と `write_file(schema, batches)` は、非圧縮の IPC V5 を各形式のバイト列として返す。
 Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間、固定幅バイナリ、Binary、Utf8 と各 large 型に対応する。
 トップレベルの Utf8 辞書列は、8・16・32・64 ビットの符号付き・符号なしインデックス、null、順序フラグを保持する。
-`write_stream` はフィールドの辞書の値や並び順が変わると、そのバッチの直前に同じ辞書 ID で辞書全体を出力する。
+`write_stream` はトップレベルの辞書の値や並び順が変わると、そのバッチの直前に同じ辞書 ID で辞書全体を出力する。
 `write_stream_with_dictionary_deltas(schema, batches)` を使うと、既存の辞書の末尾に値が追加された場合に差分だけを書き出せる。
 差分の適用に必要な累積コピー量が既定の Reader の上限を超える場合や、辞書の途中の値や順序が変わった場合は、辞書全体を出力する。
 File では、フィールドごとに全バッチで辞書の値と並び順が一致している必要がある。
-非圧縮の `write_file` は、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーに Utf8 辞書を持てる。
+非圧縮の `write_file` と `write_stream` は、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーに Utf8 辞書を持てる。
+ネストした辞書は全バッチで論理値と順序が一致している必要がある。
 空の List、NULL の親、ゼロ行バッチでも、その列に付属する辞書を安定性の比較に含める。
-この形のネストした辞書に対し、Stream Writer と LZ4 File Writer は `Unsupported` を返す。
+`write_stream_with_dictionary_deltas` と `write_file_lz4` はネストした辞書に対して `Unsupported` を返す。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
 `write_file_lz4(schema, batches)` は、トップレベルのスカラー列と、同じスカラー型のフィールドを持つ標準 `List<Struct<…>>` 列を Feather V2 互換の IPC File に書き出す。

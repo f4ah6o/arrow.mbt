@@ -166,7 +166,7 @@ fn WireBytes::write_metadata(
 fn check_writer_schema(
   schema : @arrow.Schema,
   limits : ReadLimits,
-  file_nested_dictionaries~ : Bool = false,
+  nested_dictionaries~ : Bool = false,
 ) -> Unit raise @arrow.ArrowError {
   let mut fields_left = limits.max_fields
   for field in schema.fields {
@@ -186,7 +186,7 @@ fn check_writer_schema(
               limits,
             )
             for leaf in leaves {
-              if !file_nested_dictionaries ||
+              if !nested_dictionaries ||
                 !(leaf.data_type is Dictionary(_, Utf8, _)) {
                 ignore(write_type_tag(leaf.data_type))
               }

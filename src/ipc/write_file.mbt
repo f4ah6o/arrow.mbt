@@ -86,8 +86,7 @@ fn WireBytes::prepare_footer(
 
 ///|
 /// Encodes a non-compressed IPC V5 File with footer-indexed record batches.
-/// Supports the same basic column types and limits as `write_stream`.
-/// Also supports Utf8 dictionaries as direct Struct members in a top-level List.
+/// Supports the same column types and limits as `write_stream`.
 /// Each dictionary field must have the same values in the same order in all batches.
 /// File footer metadata is separate from schema and field metadata; all require
 /// explicit values, which may be empty.
@@ -111,15 +110,7 @@ fn write_file_with_limits(
   if lz4 {
     return write_lz4_file(schema, batches, metadata, limits, output_limit)
   }
-  if schema.fields
-    .iter()
-    .any(field => {
-      match field.data_type {
-        List({ data_type: Struct(members), .. }) =>
-          members.iter().any(leaf => leaf.data_type is Dictionary(_, Utf8, _))
-        _ => false
-      }
-    }) {
+  if has_nested_writer_dictionaries(schema) {
     return write_file_nested_dictionaries(
       schema, batches, metadata, limits, output_limit,
     )
