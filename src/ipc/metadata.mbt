@@ -2,6 +2,7 @@
 /// Limits for one reader. Sizes are in bytes, counts are per message or schema.
 pub(all) struct ReadLimits {
   max_metadata_bytes : Int32
+  // Caps both the wire body and the sum of decoded buffer lengths in a message.
   max_body_bytes : Int32
   max_messages : Int32
   max_fields : Int32
@@ -305,8 +306,7 @@ fn schema_from_table(
   let features = table.vector(3, 8, limits.max_fields)
   for index in 0..<features.count {
     match signed(features.data, features.position(index), 8) {
-      0L | 1L => ()
-      2L => raise @arrow.Unsupported("IPC compressed body")
+      0L | 1L | 2L => ()
       _ => raise @arrow.Unsupported("IPC schema feature")
     }
   }

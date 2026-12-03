@@ -3,6 +3,7 @@ priv struct BatchDecoder {
   frame : Frame
   nodes : Vector
   buffers : Vector
+  lz4_compressed : Bool
   variadic : Vector
   dictionaries : Map[Int64, @arrow.ArrayData]
   mut node_index : Int32
@@ -15,13 +16,13 @@ priv struct BatchDecoder {
 fn BatchDecoder::buffer(
   self : BatchDecoder,
 ) -> @arrow.BufferView raise @arrow.ArrowError {
-  let pos = self.buffers.position(self.buffer_index)
+  let bytes = batch_buffer(self.frame.body, self.buffers, self.buffer_index)
   self.buffer_index += 1
-  let data = self.buffers.data
-  let body = self.frame.body
-  let offset = bounded(signed(data, pos, 8), body.length)
-  let length = bounded(signed(data, pos + 8, 8), body.length - offset)
-  body.slice(offset, length)
+  if self.lz4_compressed {
+    lz4_buffer(bytes)
+  } else {
+    bytes
+  }
 }
 
 ///|
@@ -170,8 +171,17 @@ fn decode_columns(
   dictionaries : Map[Int64, @arrow.ArrayData],
   limits : ReadLimits,
 ) -> (Int64, ReadOnlyArray[@arrow.ArrayData]) raise @arrow.ArrowError {
-  if batch.reference(3) is Some(_) {
-    raise @arrow.Unsupported("IPC compressed body")
+  let lz4_compressed = match batch.sub(3) {
+    None => false
+    Some(compression) => {
+      // CompressionType.LZ4_FRAME and BodyCompressionMethod.BUFFER both
+      // default to zero in the Arrow FlatBuffer schema.
+      if compression.number(0, 1, 0L) != 0L ||
+        compression.number(1, 1, 0L) != 0L {
+        raise @arrow.Unsupported("IPC compressed body")
+      }
+      true
+    }
   }
   let rows = batch.number(0, 8, 0L)
   if rows < 0L {
@@ -180,11 +190,16 @@ fn decode_columns(
   if rows > limits.max_rows {
     raise @arrow.LimitExceeded("IPC batch row limit")
   }
+  let buffers = batch.vector(2, 16, limits.max_metadata_bytes / 16)
+  if lz4_compressed {
+    check_lz4_body(frame.body, buffers, limits.max_body_bytes)
+  }
   let decoder = {
     frame,
     dictionaries,
     nodes: batch.vector(1, 16, limits.max_fields),
-    buffers: batch.vector(2, 16, limits.max_metadata_bytes / 16),
+    buffers,
+    lz4_compressed,
     variadic: batch.vector(4, 8, limits.max_fields),
     node_index: 0,
     buffer_index: 0,

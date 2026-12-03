@@ -11,7 +11,7 @@ import struct
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
-from pyarrow import types as at
+from pyarrow import feather, types as at
 
 from arrow_reference import (
     PYARROW_VERSION, ipc_bytes, missing_metadata_smoke, reference, scalar_value, type_descriptor,
@@ -20,9 +20,15 @@ from conformance import (
     DATA, MOONC_VERSION, ROOT, TARGETS, UPSTREAMS, checked, classify_read, fetch, health_check,
     invoke, json_report, load_cases, load_inputs,
 )
-from ipc_schema import schema_tables
+from ipc_schema import SchemaBuffer, schema_tables
 from typed_array_reference import build_probe
 
+
+LZ4_CASES = {
+    f"data/arrow-ipc-stream/integration/2.0.0-compression/{name}.{extension}"
+    for name in ("generated_lz4", "generated_uncompressible_lz4")
+    for extension in ("arrow_file", "stream")
+}
 
 GROUPS = (
     ("公式正常系", "compare", ("PASS", "FAIL", "UNSUPPORTED")),
@@ -118,6 +124,7 @@ def smoke_product(command):
     smoke_dictionary_before_definition(command)
     smoke_timestamp_empty_timezone(command)
     smoke_union_variants(command)
+    smoke_feather_v2(command)
 
 
 def smoke_dictionary_before_definition(command):
@@ -218,6 +225,65 @@ def smoke_union_variants(command):
                 raise ValueError(f"{file_format}: union variant smoke test failed: {measured}")
 
 
+def first_file_batch(payload):
+    # Footer.recordBatches starts with a vector of inline Block structs. The
+    # first field of a Block is its absolute offset in the IPC File.
+    (footer, _), _ = schema_tables(payload, "file")
+    blocks = footer.ref(footer.root(), 3)
+    if blocks is None or footer.unpack("<I", blocks) != 1:
+        raise ValueError("expected one Feather record batch")
+    offset = footer.unpack("<q", blocks + 4)
+    message = pa.ipc.read_message(pa.BufferReader(payload[offset:]))
+    if message.type != "record batch":
+        raise ValueError("expected Feather record batch message")
+    header = SchemaBuffer(memoryview(message.metadata))
+    return header, header.ref(header.root(), 2), memoryview(message.body)
+
+
+def smoke_feather_v2(command):
+    # The public Feather API defaults to LZ4 when available. With a repeated
+    # UTF-8 column this should include at least one actually compressed buffer.
+    table = pa.table({
+        "id": pa.array([9007199254740993, None, 2] * 128, type=pa.int64()),
+        "label": pa.array(["日本語", "", None] * 128, type=pa.string()),
+        "time": pa.array([1767323045123456, -1, None] * 128, type=pa.timestamp("us")),
+        "category": pa.array(["分類", "", None] * 128, type=pa.string()).dictionary_encode(),
+    })
+    sink = pa.BufferOutputStream()
+    feather.write_feather(table, sink, version=2)
+    compressed = sink.getvalue().to_pybytes()
+    header, batch, body = first_file_batch(compressed)
+    compression = header.ref(batch, 3)
+    if compression is None:
+        raise ValueError("PyArrow Feather V2 default did not use compression")
+    for slot in (0, 1):  # LZ4_FRAME, BUFFER (both zero/default)
+        field = header.slot(compression, slot)
+        if field is not None and header.unpack("<B", field) != 0:
+            raise ValueError("PyArrow Feather V2 default was not LZ4_FRAME/BUFFER")
+    buffers = header.ref(batch, 2)
+    count = header.unpack("<I", buffers)
+    header.checked_range(buffers + 4, count * 16)
+    ranges = [struct.unpack_from("<qq", header.data, buffers + 4 + index * 16)
+              for index in range(count)]
+    if not any(size >= 12 and body[offset + 8:offset + 12] == b"\x04\x22\x4d\x18"
+               for offset, size in ranges):
+        raise ValueError("PyArrow Feather V2 did not include an LZ4 frame")
+
+    sink = pa.BufferOutputStream()
+    feather.write_feather(table, sink, compression="uncompressed", version=2)
+    uncompressed = sink.getvalue().to_pybytes()
+    header, batch, _ = first_file_batch(uncompressed)
+    if header.ref(batch, 3) is not None:
+        raise ValueError("expected explicitly uncompressed Feather V2 reference")
+    expected = reference(uncompressed, "file", column_reader=column_model, field_reader=field_model)
+    if reference(compressed, "file", column_reader=column_model, field_reader=field_model) != expected:
+        raise ValueError("PyArrow Feather V2 compressed data differs from the uncompressed data")
+    for mode, payload in (("read", uncompressed), ("read-lz4", compressed)):
+        measured = classify_read("compare", invoke(command, mode, "file", payload), expected)
+        if measured["status"] != "PASS":
+            raise ValueError(f"PyArrow Feather V2 {mode} smoke test failed: {measured}")
+
+
 def measure(target, inputs):
     with TemporaryDirectory(prefix="arrow-ipc-reader-") as temp:
         command = build_probe(Path(temp), target, name="ipc")
@@ -226,7 +292,10 @@ def measure(target, inputs):
         results = []
         for case, payload, expected in inputs:
             expectation = case["expectation"]
-            mode = "read" if expectation == "compare" else "regression"
+            if expectation == "compare":
+                mode = "read-lz4" if case["id"] in LZ4_CASES else "read"
+            else:
+                mode = "regression"
             measured = classify_read(expectation, invoke(command, mode, case["format"], payload), expected)
             results.append({"id": case["id"], "read": measured})
         health_check(command)

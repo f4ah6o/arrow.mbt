@@ -235,3 +235,33 @@ File では Reader から取得したフッターメタデータも Writer に�
 旧データへの Reader 側の例外を Writer 検証に適用しない。
 既存の独立 Writer フィクスチャは残しており、この検証はコーパス全体の Writer 対応を示すものではない。
 View、ネスト型、辞書、圧縮の未対応範囲は、利用経路に必要なものから分けて扱う。
+
+## ARROW-010 の LZ4 IPC Reader
+
+[Arrow の Message.fbs](https://github.com/apache/arrow/blob/main/format/Message.fbs) で定義される
+`BodyCompression` の `LZ4_FRAME` / `BUFFER` を、File と Stream の共有バッチデコーダーで扱う。
+Wire のサイズ制限に加え、RecordBatch または DictionaryBatch の全バッファについて
+復号後のサイズを事前合算し、`ReadLimits.max_body_bytes` を超える場合は出力を確保する前に
+`LimitExceeded` を返す。この上限はメッセージ単位で、File または Stream 全体の保持量を制限しない。
+
+長さ 0 の Wire バッファと、長さプレフィックスが `-1` の非圧縮バッファは入力のビューを返す。
+他は長さプレフィックスを出力上限とし、LZ4 の通常フレームがちょうど 1 個で、
+出力長と消費入力長が宣言に一致する場合のみ採用する。
+不正なチェックサム、破損、途中打ち切り、余分なバイトと長さ不一致は `Invalid`。
+ZSTD と未対応の圧縮方式は従来どおり `Unsupported`。Writer は非圧縮のまま。
+
+LZ4 には [gaato/lz4 0.1.1](https://mooncakes.io/docs/gaato/lz4@0.1.1) のストリーミング
+`Decoder(until=EndOfMember)` を使う。Native、JS、Wasm、Wasm GC で動作し、
+呼び出し側の固定長出力と最大 256 KiB のデコーダーウィンドウで動く。
+固定版パッケージのライセンスは Apache-2.0。配布物に含まれる LZ4 ベースの
+エンコーダー部分は BSD 2-Clause (`LICENSE-lz4`) であり、この Reader はその部分を呼び出さない。
+
+| Mooncakes 配布物 | SHA-256 |
+| --- | --- |
+| gaato/lz4 0.1.1 | `8baa5039a48ac9633f72e8d3e1d7e971a2f881fefd72cdca1f1c106cc609af8a` |
+| gaato/codec 0.1.2 | `e433fcba6a464c542c09b3f62eb821938ef501a2388d91ac31718e1cf6af1294` |
+| gaato/codec_bytes 0.1.3 | `e63c0329804c5023285fa8b52afee055e3d39b2c207f5eec3f49eaa37fc7c353` |
+
+公式コーパスでは通常の LZ4 と、非圧縮扱いのバッファを含む LZ4 について、それぞれ File / Stream
+を PyArrow と照合する。追加の製品テストでは既定設定で生成した PyArrow Feather V2 の
+実際の LZ4 フレームを確認し、非圧縮出力と同じ値・スキーマに復号されることを確認する。
