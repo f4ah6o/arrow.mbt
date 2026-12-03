@@ -65,10 +65,24 @@ pub fn write_file(
   batches : ReadOnlyArray[@arrow.RecordBatch],
   metadata~ : ReadOnlyArray[@arrow.KeyValue] = [],
 ) -> Bytes raise @arrow.ArrowError {
-  let limits = ReadLimits::default()
+  write_file_with_limits(schema, batches, metadata, ReadLimits::default())
+}
+
+///|
+fn write_file_with_limits(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+  metadata : ReadOnlyArray[@arrow.KeyValue],
+  limits : ReadLimits,
+) -> Bytes raise @arrow.ArrowError {
   let output = new_ipc_output()
   output.append(b"ARROW1\x00\x00"[:])
-  let blocks = output.write_batches(schema, batches, limits, allow_replacement=false)
+  let blocks = output.write_batches(
+    schema,
+    batches,
+    limits,
+    allow_replacement=false,
+  )
   output.write_eos()
   let footer = WireBytes::new(limits.max_metadata_bytes)
   footer.write_footer(schema, blocks, metadata, limits)

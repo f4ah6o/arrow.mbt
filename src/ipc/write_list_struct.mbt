@@ -1,6 +1,6 @@
 ///|
-// Preflight batches containing List<Struct> or Map before building the body or
-// growing the field node and buffer vectors.
+// Preflight batches containing List<Struct>, Struct with List members, or Map
+// before building the body or growing the field node and buffer vectors.
 priv struct WriteBatchBudget {
   mut body_left : Int64
   mut metadata_left : Int64

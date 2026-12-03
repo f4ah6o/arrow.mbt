@@ -59,6 +59,7 @@ python scripts/ipc_writer_reference.py
 python scripts/ipc_dictionary_writer_reference.py
 python scripts/ipc_list_writer_reference.py
 python scripts/ipc_struct_writer_reference.py
+python scripts/ipc_struct_list_writer_reference.py
 python scripts/ipc_map_writer_reference.py
 python scripts/ipc_writer_roundtrip.py
 ```
@@ -76,6 +77,7 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
 
 File・Stream Writer は、既存のスカラー型を葉に持つトップレベルの標準 `List`、`Struct`、`List<Struct>` に対応する。
+トップレベルの標準 `Struct` は、既存のスカラーと標準 `List<スカラー>` をメンバーに持てる。
 List のオフセットは選択した子の範囲に合わせて振り直す。
 各階層の validity、NULL の親に隠れた物理値、フィールド順とメタデータを保持する。
 子のない Struct も行数と NULL を保持する。
