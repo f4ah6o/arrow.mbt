@@ -1,5 +1,8 @@
 ///|
-fn wrapped_lz4_frame(size : Int64, payload : Bytes) -> @arrow.BufferView {
+fn wrapped_compressed_buffer(
+  size : Int64,
+  payload : Bytes,
+) -> @arrow.BufferView {
   let bytes = Bytes::makei(8 + payload.length(), index => {
     if index < 8 {
       (size >> (index * 8)).to_byte()
@@ -14,7 +17,7 @@ fn wrapped_lz4_frame(size : Int64, payload : Bytes) -> @arrow.BufferView {
 fn expect_invalid_lz4(encoded : @arrow.BufferView) -> Unit raise {
   assert_true(
     try {
-      ignore(lz4_buffer(encoded))
+      ignore(decompress_buffer(Lz4Frame, encoded))
       false
     } catch {
       Invalid(_) => true
@@ -24,27 +27,32 @@ fn expect_invalid_lz4(encoded : @arrow.BufferView) -> Unit raise {
 }
 
 ///|
-test "IPC LZ4 borrowed empty and uncompressed buffers" {
-  let empty = @arrow.Buffer::new(b"storage").view().slice(4, 0)
-  let kept_empty = lz4_buffer(empty)
-  assert_eq(kept_empty.offset, 4)
-  assert_true(
-    physical_equal(
-      empty.as_bytes_view().data(),
-      kept_empty.as_bytes_view().data(),
-    ),
-  )
-  let input = wrapped_lz4_frame(-1L, b"raw")
-  let output = lz4_buffer(input)
-  assert_eq(output.offset, input.offset + 8)
-  assert_true(
-    physical_equal(input.as_bytes_view().data(), output.as_bytes_view().data()),
-  )
-  assert_eq(output.as_bytes_view(), b"raw"[:])
-  let input = wrapped_lz4_frame(-1L, b"")
-  let output = lz4_buffer(input)
-  assert_eq(output.length, 0)
-  assert_eq(output.offset, input.offset + 8)
+test "IPC compressed bodies borrow empty and uncompressed buffers" {
+  for codec in [Lz4Frame, Zstd] {
+    let empty = @arrow.Buffer::new(b"storage").view().slice(4, 0)
+    let kept_empty = decompress_buffer(codec, empty)
+    assert_eq(kept_empty.offset, 4)
+    assert_true(
+      physical_equal(
+        empty.as_bytes_view().data(),
+        kept_empty.as_bytes_view().data(),
+      ),
+    )
+    let input = wrapped_compressed_buffer(-1L, b"raw")
+    let output = decompress_buffer(codec, input)
+    assert_eq(output.offset, input.offset + 8)
+    assert_true(
+      physical_equal(
+        input.as_bytes_view().data(),
+        output.as_bytes_view().data(),
+      ),
+    )
+    assert_eq(output.as_bytes_view(), b"raw"[:])
+    let input = wrapped_compressed_buffer(-1L, b"")
+    let output = decompress_buffer(codec, input)
+    assert_eq(output.length, 0)
+    assert_eq(output.offset, input.offset + 8)
+  }
 }
 
 ///|
@@ -53,15 +61,18 @@ test "IPC LZ4 decodes exactly one frame to the declared length" {
   let frame = @lz4.compress(bytes[:], block_checksum=true)
   let size = bytes.length().to_int64()
   assert_eq(
-    lz4_buffer(wrapped_lz4_frame(size, frame)).as_bytes_view(),
+    decompress_buffer(Lz4Frame, wrapped_compressed_buffer(size, frame)).as_bytes_view(),
     bytes[:],
   )
-  expect_invalid_lz4(wrapped_lz4_frame(size - 1L, frame))
-  expect_invalid_lz4(wrapped_lz4_frame(size + 1L, frame))
-  expect_invalid_lz4(wrapped_lz4_frame(size, frame + frame))
-  expect_invalid_lz4(wrapped_lz4_frame(size, frame + b"padding"))
+  expect_invalid_lz4(wrapped_compressed_buffer(size - 1L, frame))
+  expect_invalid_lz4(wrapped_compressed_buffer(size + 1L, frame))
+  expect_invalid_lz4(wrapped_compressed_buffer(size, frame + frame))
+  expect_invalid_lz4(wrapped_compressed_buffer(size, frame + b"padding"))
   let empty = @lz4.compress(b""[:])
-  assert_eq(lz4_buffer(wrapped_lz4_frame(0L, empty)).length, 0)
+  assert_eq(
+    decompress_buffer(Lz4Frame, wrapped_compressed_buffer(0L, empty)).length,
+    0,
+  )
 }
 
 ///|
@@ -69,7 +80,10 @@ test "IPC LZ4 handles several blocks beyond the decoder window" {
   let bytes = Bytes::makei(300000, index => (index % 251).to_byte())
   for linked in [true, false] {
     let frame = @lz4.compress(bytes[:], linked~, block_checksum=true)
-    let output = lz4_buffer(wrapped_lz4_frame(bytes.length().to_int64(), frame))
+    let output = decompress_buffer(
+      Lz4Frame,
+      wrapped_compressed_buffer(bytes.length().to_int64(), frame),
+    )
     assert_eq(output.as_bytes_view(), bytes[:])
   }
 }
@@ -77,12 +91,16 @@ test "IPC LZ4 handles several blocks beyond the decoder window" {
 ///|
 test "IPC LZ4 rejects invalid prefixes, wrong framing and bad checksums" {
   expect_invalid_lz4(@arrow.Buffer::new(b"short").view())
-  expect_invalid_lz4(wrapped_lz4_frame(-2L, b"raw"))
-  expect_invalid_lz4(wrapped_lz4_frame(0L, b""))
-  expect_invalid_lz4(wrapped_lz4_frame(0L, @lz4.skippable_frame(0, b""[:])))
+  expect_invalid_lz4(wrapped_compressed_buffer(-2L, b"raw"))
+  expect_invalid_lz4(wrapped_compressed_buffer(0L, b""))
+  expect_invalid_lz4(
+    wrapped_compressed_buffer(0L, @lz4.skippable_frame(0, b""[:])),
+  )
   let frame = @lz4.compress(b"ordinary data"[:], checksum=true)
   let length = frame.length()
-  expect_invalid_lz4(wrapped_lz4_frame(13L, frame[:length - 1].to_owned()))
+  expect_invalid_lz4(
+    wrapped_compressed_buffer(13L, frame[:length - 1].to_owned()),
+  )
   let bad_checksum = Bytes::makei(length, i => {
     if i == length - 1 {
       (frame[i].to_int() ^ 1).to_byte()
@@ -90,11 +108,11 @@ test "IPC LZ4 rejects invalid prefixes, wrong framing and bad checksums" {
       frame[i]
     }
   })
-  expect_invalid_lz4(wrapped_lz4_frame(13L, bad_checksum))
+  expect_invalid_lz4(wrapped_compressed_buffer(13L, bad_checksum))
 }
 
 ///|
-fn lz4_wire_buffers(offset : Int32, length : Int32) -> Vector {
+fn compressed_wire_buffers(offset : Int32, length : Int32) -> Vector {
   // Two little-endian Arrow Buffer structs: (0, offset), (offset, length).
   {
     data: @arrow.Buffer::new(
@@ -116,34 +134,34 @@ fn lz4_wire_buffers(offset : Int32, length : Int32) -> Vector {
 }
 
 ///|
-test "IPC LZ4 budgets every buffer in a body before decompressing" {
-  let first = wrapped_lz4_frame(44L, b"frame bytes")
-  let second = wrapped_lz4_frame(-1L, b"raw bytes")
-  let buffers = lz4_wire_buffers(first.length, second.length)
+test "IPC compressed bodies budget every buffer before decompressing" {
+  let first = wrapped_compressed_buffer(44L, b"frame bytes")
+  let second = wrapped_compressed_buffer(-1L, b"raw bytes")
+  let buffers = compressed_wire_buffers(first.length, second.length)
   let body = @arrow.Buffer::new(
     first.as_bytes_view().to_owned() + second.as_bytes_view().to_owned(),
   ).view()
   // The stored body fits both budgets. Its declared output only fits 53.
   assert_true(body.length <= 52)
-  check_lz4_body(body, buffers, 53)
+  check_compressed_body(body, buffers, 53)
   assert_true(
     try {
-      check_lz4_body(body, buffers, 52)
+      check_compressed_body(body, buffers, 52)
       false
     } catch {
       LimitExceeded("IPC decompressed body size") => true
       _ => false
     },
   )
-  let oversized = wrapped_lz4_frame(0x7fffffffffffffffL, b"")
-  let empty = wrapped_lz4_frame(-1L, b"")
-  let buffers = lz4_wire_buffers(oversized.length, empty.length)
+  let oversized = wrapped_compressed_buffer(0x7fffffffffffffffL, b"")
+  let empty = wrapped_compressed_buffer(-1L, b"")
+  let buffers = compressed_wire_buffers(oversized.length, empty.length)
   let body = @arrow.Buffer::new(
     oversized.as_bytes_view().to_owned() + empty.as_bytes_view().to_owned(),
   ).view()
   assert_true(
     try {
-      check_lz4_body(body, buffers, 256)
+      check_compressed_body(body, buffers, 256)
       false
     } catch {
       LimitExceeded("IPC decompressed body size") => true

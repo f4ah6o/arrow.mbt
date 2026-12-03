@@ -13,5 +13,7 @@ source = "src"
 supported_targets = "native+js+wasm+wasm-gc"
 
 import {
+  "gaato/codec@0.1.2",
   "gaato/lz4@0.1.1",
+  "gaato/zstd@0.6.1",
 }

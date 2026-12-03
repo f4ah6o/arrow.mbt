@@ -30,6 +30,12 @@ LZ4_CASES = {
     for extension in ("arrow_file", "stream")
 }
 
+ZSTD_CASES = {
+    f"data/arrow-ipc-stream/integration/2.0.0-compression/{name}.{extension}"
+    for name in ("generated_zstd", "generated_uncompressible_zstd")
+    for extension in ("arrow_file", "stream")
+}
+
 GROUPS = (
     ("公式正常系", "compare", ("PASS", "FAIL", "UNSUPPORTED")),
     ("クラッシュ回帰", "regression", ("Decoded", "Invalid", "Unsupported", "LimitExceeded", "FAIL")),
@@ -283,6 +289,63 @@ def smoke_feather_v2(command):
         if measured["status"] != "PASS":
             raise ValueError(f"PyArrow Feather V2 {mode} smoke test failed: {measured}")
 
+    smoke_zstd(command, table, uncompressed)
+
+
+def smoke_zstd(command, table, uncompressed_file):
+    sink = pa.BufferOutputStream()
+    feather.write_feather(table, sink, compression="zstd", version=2)
+    compressed_file = sink.getvalue().to_pybytes()
+
+    def write_stream(compression):
+        sink = pa.BufferOutputStream()
+        options = pa.ipc.IpcWriteOptions(compression=compression)
+        with pa.ipc.new_stream(sink, table.schema, options=options) as writer:
+            writer.write_table(table)
+        return sink.getvalue().to_pybytes()
+
+    for file_format, compressed, uncompressed in (
+        ("file", compressed_file, uncompressed_file),
+        ("stream", write_stream("zstd"), write_stream(None)),
+    ):
+        if file_format == "file":
+            header, batch, body = first_file_batch(compressed)
+        else:
+            message, = [message for message in pa.ipc.MessageReader.open_stream(compressed)
+                        if message.type == "record batch"]
+            header = SchemaBuffer(memoryview(message.metadata))
+            batch = header.ref(header.root(), 2)
+            body = memoryview(message.body)
+
+        compression = header.ref(batch, 3)
+        if compression is None:
+            raise ValueError(f"{file_format}: missing ZSTD compression metadata")
+        codec = header.slot(compression, 0)
+        method = header.slot(compression, 1)
+        if (codec is None or header.unpack("<B", codec) != 1
+                or (method is not None and header.unpack("<B", method) != 0)):
+            raise ValueError(f"{file_format}: expected ZSTD/BUFFER")
+        buffers = header.ref(batch, 2)
+        count = header.unpack("<I", buffers)
+        header.checked_range(buffers + 4, count * 16)
+        ranges = (struct.unpack_from("<qq", header.data, buffers + 4 + index * 16)
+                  for index in range(count))
+        if not any(size >= 12 and 0 <= offset <= offset + size <= len(body)
+                   and struct.unpack_from("<q", body, offset)[0] >= 0
+                   and body[offset + 8:offset + 12].tobytes() == bytes.fromhex("28b52ffd")
+                   for offset, size in ranges):
+            raise ValueError(f"{file_format}: PyArrow did not write a ZSTD frame")
+
+        expected = reference(uncompressed, file_format, column_reader=column_model,
+                             field_reader=field_model)
+        if reference(compressed, file_format, column_reader=column_model,
+                     field_reader=field_model) != expected:
+            raise ValueError(f"{file_format}: PyArrow ZSTD data differs from uncompressed data")
+        for mode, payload in (("read", uncompressed), ("read-zstd", compressed)):
+            measured = classify_read("compare", invoke(command, mode, file_format, payload), expected)
+            if measured["status"] != "PASS":
+                raise ValueError(f"{file_format}: {mode} smoke test failed: {measured}")
+
 
 def measure(target, inputs):
     with TemporaryDirectory(prefix="arrow-ipc-reader-") as temp:
@@ -292,10 +355,14 @@ def measure(target, inputs):
         results = []
         for case, payload, expected in inputs:
             expectation = case["expectation"]
-            if expectation == "compare":
-                mode = "read-lz4" if case["id"] in LZ4_CASES else "read"
-            else:
+            if expectation != "compare":
                 mode = "regression"
+            elif case["id"] in LZ4_CASES:
+                mode = "read-lz4"
+            elif case["id"] in ZSTD_CASES:
+                mode = "read-zstd"
+            else:
+                mode = "read"
             measured = classify_read(expectation, invoke(command, mode, case["format"], payload), expected)
             results.append({"id": case["id"], "read": measured})
         health_check(command)
