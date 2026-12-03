@@ -166,6 +166,7 @@ fn WireBytes::write_metadata(
 fn check_writer_schema(
   schema : @arrow.Schema,
   limits : ReadLimits,
+  file_nested_dictionaries~ : Bool = false,
 ) -> Unit raise @arrow.ArrowError {
   let mut fields_left = limits.max_fields
   for field in schema.fields {
@@ -177,8 +178,20 @@ fn check_writer_schema(
       List(element) => {
         fields_left -= writer_field_count(1, 2, fields_left, limits)
         match element.data_type {
-          Struct(leaves) =>
-            fields_left -= writer_scalar_fields(leaves, 3, fields_left, limits)
+          Struct(leaves) => {
+            fields_left -= writer_field_count(
+              leaves.length(),
+              3,
+              fields_left,
+              limits,
+            )
+            for leaf in leaves {
+              if !file_nested_dictionaries ||
+                !(leaf.data_type is Dictionary(_, Utf8, _)) {
+                ignore(write_type_tag(leaf.data_type))
+              }
+            }
+          }
           scalar => ignore(write_type_tag(scalar))
         }
       }
@@ -229,25 +242,12 @@ fn writer_field_count(
 }
 
 ///|
-fn writer_scalar_fields(
-  fields : ReadOnlyArray[@arrow.Field],
-  depth : Int32,
-  remaining : Int32,
-  limits : ReadLimits,
-) -> Int32 raise @arrow.ArrowError {
-  let count = writer_field_count(fields.length(), depth, remaining, limits)
-  for field in fields {
-    ignore(write_type_tag(field.data_type))
-  }
-  count
-}
-
-///|
 fn WireBytes::write_field(
   self : WireBytes,
   field : @arrow.Field,
-  index : Int32,
+  dictionary_id : Int64,
   limits : ReadLimits,
+  nested_members? : Map[Int32, Int64],
 ) -> Int32 raise @arrow.ArrowError {
   let (kind, dictionary) = match field.data_type {
     Dictionary(indices, Utf8, ordered) =>
@@ -292,8 +292,7 @@ fn WireBytes::write_field(
   if dictionary is Some((indices, ordered)) {
     let encoding = self.table([8, 4, 1])
     self.link(item.slots[4], encoding.pos)
-    // The field position is also the ID in its DictionaryBatch.
-    self.put(encoding.slots[0], 8, index.to_int64())
+    self.put(encoding.slots[0], 8, dictionary_id)
     let index_type = self.write_type(Integer(indices))
     self.link(encoding.slots[1], index_type.pos)
     self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
@@ -303,7 +302,15 @@ fn WireBytes::write_field(
     let children = self.vector(fields.length(), 4, 4)
     self.link(item.slots[5], children)
     for child_index, child in fields {
-      let encoded = self.write_field(child, index, limits)
+      let encoded = if kind is List(_) {
+        self.write_field(child, dictionary_id, limits, nested_members?)
+      } else {
+        let id = match nested_members {
+          Some(ids) => ids.get(child_index).unwrap_or(dictionary_id)
+          None => dictionary_id
+        }
+        self.write_field(child, id, limits)
+      }
       self.link(children + 4 + 4 * child_index, encoded)
     }
   }
@@ -319,6 +326,7 @@ fn WireBytes::write_schema(
   self : WireBytes,
   schema : @arrow.Schema,
   limits : ReadLimits,
+  nested_ids? : Map[Int32, Map[Int32, Int64]],
 ) -> Int32 raise @arrow.ArrowError {
   let table = self.table([0, 4, if schema.metadata.is_empty() { 0 } else { 4 }])
   let fields = self.vector(schema.fields.length(), 4, 4)
@@ -328,7 +336,16 @@ fn WireBytes::write_schema(
     self.link(table.slots[2], metadata)
   }
   for index, field in schema.fields {
-    let item = self.write_field(field, index, limits)
+    let nested_members = match nested_ids {
+      Some(ids) => ids.get(index)
+      None => None
+    }
+    let item = self.write_field(
+      field,
+      index.to_int64(),
+      limits,
+      nested_members?,
+    )
     self.link(fields + 4 + 4 * index, item)
   }
   table.pos

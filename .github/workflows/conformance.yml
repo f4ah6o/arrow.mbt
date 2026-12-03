@@ -64,6 +64,8 @@ jobs:
         run: python scripts/ipc_struct_writer_reference.py --target "${{ matrix.target }}"
       - name: Validate List of Struct IPC File and Stream round-trips
         run: python scripts/ipc_list_struct_writer_reference.py --target "${{ matrix.target }}"
+      - name: Validate nested Utf8 dictionaries in ordinary IPC File
+        run: python scripts/ipc_file_nested_dictionary_reference.py --target "${{ matrix.target }}"
       - name: Validate standard Map IPC File and Stream round-trips
         run: python scripts/ipc_map_writer_reference.py --target "${{ matrix.target }}"
       - name: Validate Struct with scalar List members in IPC File and Stream

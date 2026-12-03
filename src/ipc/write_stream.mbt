@@ -275,10 +275,12 @@ fn WireBytes::write_batch_frame(
   is_delta~ : Bool = false,
   body_limit~ : Int32 = output.limit,
   lz4_budget? : Lz4BatchBudget,
+  preflighted~ : Bool = false,
 ) -> WrittenBlock raise @arrow.ArrowError {
   let available = output.limit - output.bytes.length()
   let available_body = body_limit.min(available)
-  let body_limit = if lz4_budget is None &&
+  let body_limit = if !preflighted &&
+    lz4_budget is None &&
     columns
     .iter()
     .any(column => {
@@ -344,6 +346,36 @@ fn same_dictionary(
 }
 
 ///|
+fn writer_dictionary_changed(
+  previous : @arrow.ArrayData?,
+  values : @arrow.ArrayData,
+  allow_replacement : Bool,
+) -> Bool raise @arrow.ArrowError {
+  if previous is Some(previous) {
+    if same_dictionary(previous, values) {
+      return false
+    }
+    if !allow_replacement {
+      raise @arrow.Unsupported(
+        "IPC writer requires stable dictionaries across batches",
+      )
+    }
+  }
+  true
+}
+
+///|
+fn check_writer_dictionary_rows(
+  values : @arrow.ArrayData,
+  limits : ReadLimits,
+) -> Unit raise @arrow.ArrowError {
+  if values.length > limits.max_rows ||
+    values.length > limits.max_values_per_batch {
+    raise @arrow.LimitExceeded("IPC writer dictionary row or value limit")
+  }
+}
+
+///|
 fn dictionary_prefix(
   left : @arrow.ArrayData,
   right : @arrow.ArrayData,
@@ -404,6 +436,7 @@ fn check_writer_batch(
   batch : @arrow.RecordBatch,
   schema : @arrow.Schema,
   limits : ReadLimits,
+  validate_values~ : Bool = true,
 ) -> Unit raise @arrow.ArrowError {
   if batch.schema != schema {
     raise @arrow.Invalid("IPC writer batch schema differs from its container")
@@ -454,7 +487,9 @@ fn check_writer_batch(
       _ => ()
     }
   }
-  batch.validate_full()
+  if validate_values {
+    batch.validate_full()
+  }
 }
 
 ///|
@@ -462,10 +497,11 @@ fn WireBytes::write_schema_frame(
   output : WireBytes,
   schema : @arrow.Schema,
   limits : ReadLimits,
+  nested_ids? : Map[Int32, Map[Int32, Int64]],
 ) -> Unit raise @arrow.ArrowError {
   let schema_message = WireBytes::new(limits.max_metadata_bytes)
   let message = schema_message.write_message(1L, 0L)
-  let encoded_schema = schema_message.write_schema(schema, limits)
+  let encoded_schema = schema_message.write_schema(schema, limits, nested_ids?)
   schema_message.link(message.slots[2], encoded_schema)
   output.write_frame(schema_message)
 }
@@ -513,23 +549,13 @@ fn WireBytes::write_batches(
     for index in dictionary_fields {
       let values = batch.columns[index].dictionary.unwrap()
       let previous = active.get(index)
-      if previous is Some(previous) {
-        if same_dictionary(previous, values) {
-          continue
-        }
-        if !allow_replacement {
-          raise @arrow.Unsupported(
-            "IPC writer requires stable dictionaries across batches",
-          )
-        }
+      if !writer_dictionary_changed(previous, values, allow_replacement) {
+        continue
       }
       if schema_and_records + dictionaries.length().to_int64() >= message_limit {
         raise @arrow.LimitExceeded("IPC writer message limit")
       }
-      if values.length > limits.max_rows ||
-        values.length > limits.max_values_per_batch {
-        raise @arrow.LimitExceeded("IPC writer dictionary row or value limit")
-      }
+      check_writer_dictionary_rows(values, limits)
       let mut payload = values
       let mut is_delta = false
       if emit_deltas &&

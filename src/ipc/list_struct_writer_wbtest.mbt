@@ -180,7 +180,7 @@ test "File and Stream refuse non-scalar leaves under List of Struct" {
       false,
     ),
     Union(Dense, [0], [leaf]),
-    Dictionary(UInt8, Utf8, false),
+    Dictionary(UInt8, Binary, false),
     Utf8View,
     BinaryView,
   ]

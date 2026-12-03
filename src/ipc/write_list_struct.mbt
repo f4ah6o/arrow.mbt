@@ -89,7 +89,24 @@ fn preflight_nested_batch(
   body_limit : Int32,
   available : Int32,
 ) -> Unit raise @arrow.ArrowError {
-  let metadata_overhead = IPC_RECORD_METADATA_BASE
+  if preflight_batch_size(
+      columns,
+      metadata_limit,
+      body_limit,
+      IPC_RECORD_METADATA_BASE,
+    ) >
+    available.to_int64() {
+    raise @arrow.LimitExceeded("IPC writer byte limit")
+  }
+}
+
+///|
+fn preflight_batch_size(
+  columns : ReadOnlyArray[@arrow.ArrayData],
+  metadata_limit : Int32,
+  body_limit : Int32,
+  metadata_overhead : Int64,
+) -> Int64 raise @arrow.ArrowError {
   let metadata_limit = metadata_limit.to_int64()
   let body_limit = body_limit.to_int64()
   let budget = {
@@ -99,12 +116,5 @@ fn preflight_nested_batch(
   for column in columns {
     budget.column(column)
   }
-  let frame = 8L +
-    metadata_limit -
-    budget.metadata_left +
-    body_limit -
-    budget.body_left
-  if frame > available.to_int64() {
-    raise @arrow.LimitExceeded("IPC writer byte limit")
-  }
+  8L + metadata_limit - budget.metadata_left + body_limit - budget.body_left
 }
