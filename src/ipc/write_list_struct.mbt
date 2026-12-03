@@ -89,9 +89,7 @@ fn preflight_nested_batch(
   body_limit : Int32,
   available : Int32,
 ) -> Unit raise @arrow.ArrowError {
-  // The uncompressed record message, including two aligned vector headers,
-  // occupies 96 bytes before counting the 16-byte nodes and buffers.
-  let metadata_overhead = 96L
+  let metadata_overhead = IPC_RECORD_METADATA_BASE
   let metadata_limit = metadata_limit.to_int64()
   let body_limit = body_limit.to_int64()
   let budget = {

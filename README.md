@@ -39,7 +39,12 @@ File では、フィールドごとに全バッチで辞書の値と並び順が
 ネストした辞書列と Utf8 以外の辞書値は `Unsupported` になる。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
-Writer は非圧縮 IPC を出力する。 [File Writer の設計](ARCHITECTURE.md#arrow-006-の-ipc-file-writer)
+`write_file_lz4(schema, batches)` はトップレベルのスカラー列を Feather V2 互換の IPC File に書き出す。
+バッファごとに LZ4 フレームと元のバイト列のうち小さい方を格納する。
+圧縮後の File と、全レコードを非圧縮で格納した場合の File は、どちらも 64 MiB まで。
+非圧縮換算には、パディング済みのバッファ、各レコードのメタデータとフレーム、ヘッダー、スキーマ、EOS、フッター、トレーラーを含む。
+圧縮用の作業領域も、書き出し済みのバイト数と合わせて 64 MiB の上限で検査する。
+[File Writer の設計](ARCHITECTURE.md#arrow-006-の-ipc-file-writer)
 
 ## 互換性を再測定する
 

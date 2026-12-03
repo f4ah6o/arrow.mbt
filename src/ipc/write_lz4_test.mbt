@@ -1,0 +1,63 @@
+///|
+test "LZ4 file writer rejects nested, dictionary and view schemas without batches" {
+  let leaf = @arrow.Field::new("item", Utf8)
+  let kinds : Array[@arrow.DataType] = [
+    List(leaf),
+    Struct([leaf]),
+    Map(
+      @arrow.Field::new(
+        "entries",
+        Struct([
+          @arrow.Field::new("key", Utf8, nullable=false),
+          @arrow.Field::new("value", Utf8),
+        ]),
+        nullable=false,
+      ),
+      false,
+    ),
+    Dictionary(Int8, Utf8, false),
+    Utf8View,
+    BinaryView,
+  ]
+  for kind in kinds {
+    let schema = @arrow.Schema::new([@arrow.Field::new("values", kind)])
+    assert_true(
+      (Ok(@ipc.write_file_lz4(schema, [])) catch { error => Err(error) })
+      is Err(Unsupported(_)),
+    )
+  }
+}
+
+///|
+test "LZ4 file writer preserves empty and bufferless batches" {
+  let schema = @arrow.Schema::new([@arrow.Field::new("nulls", Null)])
+  let zero = @arrow.RecordBatch::new(schema, [@arrow.ArrayData::new(Null, 0L)])
+  let three = @arrow.RecordBatch::new(schema, [@arrow.ArrayData::new(Null, 3L)])
+  let metadata : ReadOnlyArray[@arrow.KeyValue] = [
+    { key: b"footer", value: Some(b""), },
+  ]
+  let bytes = @ipc.write_file_lz4(schema, [zero, three], metadata~)
+  let reader = @ipc.FileReader::new(@arrow.Buffer::new(bytes).view())
+  assert_true(reader.schema == schema)
+  assert_true(reader.metadata == metadata)
+  assert_eq(reader.num_batches(), 2)
+  assert_true(reader.get_batch(1).columns[0].is_logically_null(2L))
+  assert_eq(reader.get_batch(0).num_rows, 0L)
+  assert_eq(@ipc.read_file(@ipc.write_file_lz4(schema, [])).batches.length(), 0)
+}
+
+///|
+test "LZ4 file writer normalizes sliced bitmaps and large offsets" {
+  let schema = @arrow.Schema::new([@arrow.Field::new("text", LargeUtf8)])
+  let text = "圧縮".repeat(30)
+  let builder = @arrow.ArrayBuilder::new(LargeUtf8)
+  for value in [Some("discard"), Some(text), None, Some(""), Some("after")] {
+    builder.append(value.map(value => @arrow.Scalar::Text(value)))
+  }
+  let batch = @arrow.RecordBatch::new(schema, [builder.finish()]).slice(1L, 3L)
+  let result = @ipc.read_file(@ipc.write_file_lz4(schema, [batch]))
+  let column = @arrow.StringArray::new(result.batches[0].columns[0])
+  assert_eq(column.get(0L), Some(text))
+  assert_eq(column.get(1L), None)
+  assert_eq(column.get(2L), Some(""))
+}

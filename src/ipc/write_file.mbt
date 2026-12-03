@@ -74,20 +74,54 @@ fn write_file_with_limits(
   batches : ReadOnlyArray[@arrow.RecordBatch],
   metadata : ReadOnlyArray[@arrow.KeyValue],
   limits : ReadLimits,
+  lz4~ : Bool = false,
+  output_limit~ : Int32 = IPC_WRITE_MAX_BYTES,
 ) -> Bytes raise @arrow.ArrowError {
-  let output = new_ipc_output()
+  let output = WireBytes::new(output_limit)
+  let logical_budget = if lz4 {
+    Some({ remaining: output_limit.to_int64(), })
+  } else {
+    None
+  }
   output.append(b"ARROW1\x00\x00"[:])
   let blocks = output.write_batches(
     schema,
     batches,
     limits,
     allow_replacement=false,
+    logical_budget?,
   )
   output.write_eos()
   let footer = WireBytes::new(limits.max_metadata_bytes)
   footer.write_footer(schema, blocks, metadata, limits)
+  if logical_budget is Some(budget) {
+    // EOS (8 bytes), the footer, and the trailer (10 bytes) have identical
+    // sizes in the uncompressed File.
+    budget.charge(8L + footer.bytes.length().to_int64() + 10L)
+  }
   output.append_wire(footer)
   output.number(4, footer.bytes.length().to_int64())
   output.append(b"ARROW1"[:])
   Bytes::from_array(output.bytes[:])
+}
+
+///|
+/// Encodes an IPC V5 File (Feather V2) with LZ4 frame compression per buffer.
+/// Supports the top-level scalar types of `write_file`. Nonempty buffers
+/// are stored raw when a frame would not make them smaller.
+/// Both the encoded File and its equivalent uncompressed File are limited
+/// to 64 MiB. Staged compression buffers are bounded together with the bytes
+/// already written.
+pub fn write_file_lz4(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+  metadata~ : ReadOnlyArray[@arrow.KeyValue] = [],
+) -> Bytes raise @arrow.ArrowError {
+  write_file_with_limits(
+    schema,
+    batches,
+    metadata,
+    ReadLimits::default(),
+    lz4=true,
+  )
 }

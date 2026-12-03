@@ -195,8 +195,9 @@ fn WireBytes::write_record_batch(
   self : WireBytes,
   batch : WriteBatch,
   rows : Int64,
+  lz4~ : Bool = false,
 ) -> Int32 raise @arrow.ArrowError {
-  let table = self.table([8, 4, 4])
+  let table = if lz4 { self.table([8, 4, 4, 4]) } else { self.table([8, 4, 4]) }
   self.put(table.slots[0], 8, rows)
   let nodes = self.vector(batch.nodes.length(), 16, 8)
   self.link(table.slots[1], nodes)
@@ -213,6 +214,10 @@ fn WireBytes::write_record_batch(
     let pos = buffers + 4 + 16 * index
     self.put(pos, 8, offset)
     self.put(pos + 8, 8, length)
+  }
+  if lz4 {
+    let compression = self.table([]) // BodyCompression defaults to LZ4_FRAME and BUFFER.
+    self.link(table.slots[3], compression.pos)
   }
   table.pos
 }
@@ -244,6 +249,10 @@ fn WireBytes::write_frame(
 }
 
 ///|
+// Uncompressed record metadata includes the two aligned vector headers.
+const IPC_RECORD_METADATA_BASE : Int64 = 96L
+
+///|
 priv struct WrittenBlock {
   offset : Int64
   metadata_size : Int64
@@ -265,6 +274,7 @@ fn WireBytes::write_batch_frame(
   dictionary_id? : Int64,
   is_delta~ : Bool = false,
   body_limit~ : Int32 = output.limit,
+  logical_budget? : Lz4FileBudget,
 ) -> WrittenBlock raise @arrow.ArrowError {
   let available = output.limit - output.bytes.length()
   let available_body = body_limit.min(available)
@@ -284,9 +294,20 @@ fn WireBytes::write_batch_frame(
   } else {
     available_body
   }
-  let data = { body: WireBytes::new(body_limit), nodes: [], buffers: [], }
-  for column in columns {
-    data.column(column)
+  let data = if logical_budget is Some(budget) {
+    write_lz4_batch(
+      columns,
+      available_body.min(limits.max_body_bytes),
+      limits.max_body_bytes,
+      available,
+      logical_budget=budget,
+    )
+  } else {
+    let data = { body: WireBytes::new(body_limit), nodes: [], buffers: [], }
+    for column in columns {
+      data.column(column)
+    }
+    data
   }
   let metadata = WireBytes::new(limits.max_metadata_bytes)
   let body_size = data.body.bytes.length().to_int64()
@@ -305,7 +326,11 @@ fn WireBytes::write_batch_frame(
     let encoded = metadata.write_record_batch(data, rows)
     metadata.link(dictionary.slots[1], encoded)
   } else {
-    let encoded = metadata.write_record_batch(data, rows)
+    let encoded = metadata.write_record_batch(
+      data,
+      rows,
+      lz4=logical_budget is Some(_),
+    )
     metadata.link(message.slots[2], encoded)
   }
   let offset = output.bytes.length().to_int64()
@@ -387,7 +412,14 @@ fn WireBytes::write_batches(
   limits : ReadLimits,
   allow_replacement~ : Bool,
   emit_deltas~ : Bool = false,
+  logical_budget? : Lz4FileBudget,
 ) -> WrittenBlocks raise @arrow.ArrowError {
+  if logical_budget is Some(_) {
+    for field in schema.fields {
+      // The scalar tag lookup rejects dictionaries, nested types and views.
+      ignore(write_type_tag(field.data_type))
+    }
+  }
   check_writer_schema(schema, limits)
   let dictionary_fields = []
   if !batches.is_empty() {
@@ -407,6 +439,10 @@ fn WireBytes::write_batches(
   let encoded_schema = schema_message.write_schema(schema, limits)
   schema_message.link(message.slots[2], encoded_schema)
   output.write_frame(schema_message)
+  if logical_budget is Some(budget) {
+    // The File header and schema frame are identical in both representations.
+    budget.charge(output.bytes.length().to_int64())
+  }
   let dictionaries = []
   let records = []
   let active : Map[Int32, @arrow.ArrayData] = Map(
@@ -521,7 +557,13 @@ fn WireBytes::write_batches(
       active[index] = values
     }
     records.push(
-      output.write_batch_frame(batch.columns, rows, limits, body_limit~),
+      output.write_batch_frame(
+        batch.columns,
+        rows,
+        limits,
+        body_limit~,
+        logical_budget?,
+      ),
     )
   }
   { dictionaries, records, }
@@ -534,8 +576,11 @@ fn WireBytes::write_eos(self : WireBytes) -> Unit raise @arrow.ArrowError {
 }
 
 ///|
+const IPC_WRITE_MAX_BYTES : Int32 = 64 * 1024 * 1024
+
+///|
 fn new_ipc_output() -> WireBytes {
-  WireBytes::new(64 * 1024 * 1024)
+  WireBytes::new(IPC_WRITE_MAX_BYTES)
 }
 
 ///|

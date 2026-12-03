@@ -12,6 +12,8 @@ pub fn read_stream(Bytes, limits? : ReadLimits) -> IpcData raise @arrow.ArrowErr
 
 pub fn write_file(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch], metadata? : ReadOnlyArray[@arrow.KeyValue]) -> Bytes raise @arrow.ArrowError
 
+pub fn write_file_lz4(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch], metadata? : ReadOnlyArray[@arrow.KeyValue]) -> Bytes raise @arrow.ArrowError
+
 pub fn write_stream(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch]) -> Bytes raise @arrow.ArrowError
 
 pub fn write_stream_with_dictionary_deltas(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch]) -> Bytes raise @arrow.ArrowError
