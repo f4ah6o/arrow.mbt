@@ -31,6 +31,12 @@ SQL と正規化後のハッシュ、ゼロにした範囲は [struct-provenance
 `python scripts/ipc_struct_writer_reference.py` で File と Stream に書き戻し、
 フィールド順、BIGINT の精度、日本語、空文字、子の NULL と親の NULL を PyArrow で照合する。
 
+`nested.arrows` は、同じワーカーで [nested.sql](nested.sql) を実行して取得した 688 バイトの生の IPC Stream。
+新規に起動した 2 つのブラウザセッションで同じバイト列を取得した。
+SQL と出力のハッシュは [nested-provenance.json](nested-provenance.json) に記録する。
+`python scripts/ipc_list_struct_writer_reference.py` で File と Stream に書き戻し、
+List の要素フィールド、Struct のフィールド順、BIGINT、日本語、空文字、空リスト、NULL リストを照合する。
+
 ## IPC の再採取
 
 Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。
@@ -47,7 +53,9 @@ npm install --prefix "$deps" --ignore-scripts --no-audit --no-fund --save-exact 
 node conformance/duckdb-wasm/capture.mjs "$deps"
 node conformance/duckdb-wasm/capture.mjs --list "$deps"
 node conformance/duckdb-wasm/capture.mjs --struct "$deps"
+node conformance/duckdb-wasm/capture.mjs --nested "$deps"
 ```
 
-依存ディレクトリの後に新規ファイルのパスを指定すると、採取した生バイト列も保存される。
-CI は収録済みの 608、624、744 バイトの入力を使い、検証時に DuckDB-Wasm や Chromium を必要としない。
+依存ディレクトリの後に新規ファイルのパスを指定すると、照合済みのバイト列を保存する。
+`--nested` は Chromium を起動し直して 2 回採取し、両方の生バイト列を照合する。
+CI は収録済みの 608、624、744、688 バイトの入力を使い、検証時に DuckDB-Wasm や Chromium を必要としない。

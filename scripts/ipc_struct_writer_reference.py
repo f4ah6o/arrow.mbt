@@ -55,14 +55,20 @@ def expected_layout(batch):
     def column_layout(column):
         length = len(column)
         nodes.append((length, column.null_count))
+        kind = column.type
+        if at.is_null(kind):
+            return
         validity = bytearray((length + 7) // 8) if column.null_count else bytearray()
         if validity:
             for index, valid in enumerate(column.is_valid().to_pylist()):
                 if valid:
                     validity[index // 8] |= 1 << (index % 8)
         buffers.append(bytes(validity))
-        kind = column.type
-        if at.is_struct(kind):
+        if at.is_list(kind):
+            offsets = column.offsets.to_pylist()
+            buffers.append(struct.pack(f"<{length + 1}i", *(i - offsets[0] for i in offsets)))
+            column_layout(column.values.slice(offsets[0], offsets[-1] - offsets[0]))
+        elif at.is_struct(kind):
             for index in range(kind.num_fields):
                 column_layout(column.field(index))
         elif at.is_string(kind):
@@ -70,12 +76,20 @@ def expected_layout(batch):
             indices = struct.unpack_from(f"<{length + 1}i", offsets, 4 * column.offset)
             buffers.append(struct.pack(f"<{length + 1}i", *(i - indices[0] for i in indices)))
             buffers.append(bytes(values[indices[0]:indices[-1]]))
+        elif at.is_boolean(kind):
+            values = bytearray((length + 7) // 8)
+            data = column.buffers()[1]
+            for index in range(length):
+                bit = column.offset + index
+                if data[bit // 8] & (1 << (bit % 8)):
+                    values[index // 8] |= 1 << (index % 8)
+            buffers.append(bytes(values))
         elif at.is_integer(kind):
             width = kind.bit_width // 8
             start = column.offset * width
             buffers.append(bytes(column.buffers()[1][start:start + length * width]))
         else:
-            raise ValueError(f"unexpected Struct fixture type: {kind}")
+            raise ValueError(f"unexpected nested fixture type: {kind}")
 
     for column in batch.columns:
         column_layout(column)
@@ -111,6 +125,10 @@ def verify_output(payload, file_format, schema, batches, expected_wire_schema):
     verify_framing(payload, file_format)
     if wire_schema(payload, file_format) != expected_wire_schema:
         raise ValueError(f"{file_format}: ordered field names or raw metadata changed")
+    if file_format == "file":
+        with pa.ipc.open_stream(payload[8:]) as header:
+            if not header.schema.equals(schema, check_metadata=True):
+                raise ValueError(f"file: header types or nullability changed: {header.schema}")
     opener = pa.ipc.open_file if file_format == "file" else pa.ipc.open_stream
     with opener(payload) as reader:
         if not reader.schema.equals(schema, check_metadata=True):

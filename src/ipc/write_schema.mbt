@@ -168,19 +168,47 @@ fn check_writer_schema(
       raise @arrow.LimitExceeded("IPC writer field or depth limit")
     }
     fields_left -= 1
-    if field.data_type is (List(_) | Struct(_)) {
-      let children = field.data_type.children()
-      if children.length() > fields_left ||
-        (!children.is_empty() && limits.max_depth < 2) {
-        raise @arrow.LimitExceeded("IPC writer field or depth limit")
+    match field.data_type {
+      List(element) => {
+        fields_left -= writer_field_count(1, 2, fields_left, limits)
+        match element.data_type {
+          Struct(leaves) =>
+            fields_left -= writer_scalar_fields(leaves, 3, fields_left, limits)
+          scalar => ignore(write_type_tag(scalar))
+        }
       }
-      fields_left -= children.length()
-      // The scalar tag check rejects all nested and dictionary children.
-      for child in children {
-        ignore(write_type_tag(child.data_type))
-      }
+      Struct(leaves) =>
+        fields_left -= writer_scalar_fields(leaves, 2, fields_left, limits)
+      _ => ()
     }
   }
+}
+
+///|
+fn writer_field_count(
+  count : Int32,
+  depth : Int32,
+  remaining : Int32,
+  limits : ReadLimits,
+) -> Int32 raise @arrow.ArrowError {
+  if count > remaining || (count != 0 && depth > limits.max_depth) {
+    raise @arrow.LimitExceeded("IPC writer field or depth limit")
+  }
+  count
+}
+
+///|
+fn writer_scalar_fields(
+  fields : ReadOnlyArray[@arrow.Field],
+  depth : Int32,
+  remaining : Int32,
+  limits : ReadLimits,
+) -> Int32 raise @arrow.ArrowError {
+  let count = writer_field_count(fields.length(), depth, remaining, limits)
+  for field in fields {
+    ignore(write_type_tag(field.data_type))
+  }
+  count
 }
 
 ///|
