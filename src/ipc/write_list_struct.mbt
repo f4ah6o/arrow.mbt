@@ -1,5 +1,5 @@
 ///|
-// Preflight batches containing List<Struct> before building the body or
+// Preflight batches containing List<Struct> or Map before building the body or
 // growing the field node and buffer vectors.
 priv struct WriteBatchBudget {
   mut body_left : Int64
@@ -38,10 +38,14 @@ fn WriteBatchBudget::column(
   let nulls = bitmap_null_count(column.validity, column.offset, length)
   self.buffer(if nulls == 0L { 0L } else { bitmap_size })
   match kind {
-    List(_) => {
+    List(_) | Map(_, _) => {
       self.buffer((length + 1L) * 4L)
       let (first, selected) = list_child_range(column)
-      self.column(column.children[0].slice(first, selected))
+      let child = column.children[0].slice(first, selected)
+      if kind is Map(_, _) {
+        check_map_entries(child)
+      }
+      self.column(child)
     }
     Struct(_) =>
       for child in column.children {
@@ -63,7 +67,23 @@ fn WriteBatchBudget::column(
 }
 
 ///|
-fn preflight_list_struct_batch(
+fn check_map_entries(
+  entries : @arrow.ArrayData,
+) -> Unit raise @arrow.ArrowError {
+  let keys = entries.children[0].slice(entries.offset, entries.length)
+  // Struct availability uses child-logical coordinates. The key slice and
+  // entries view each carry their own physical offset into their bitmaps.
+  ignore(entries.children[1].slice(entries.offset, entries.length))
+  if bitmap_null_count(entries.validity, entries.offset, entries.length) != 0L ||
+    bitmap_null_count(keys.validity, keys.offset, keys.length) != 0L {
+    raise @arrow.Invalid(
+      "IPC writer Map entries and keys must not contain nulls",
+    )
+  }
+}
+
+///|
+fn preflight_nested_batch(
   columns : ReadOnlyArray[@arrow.ArrayData],
   metadata_limit : Int32,
   body_limit : Int32,

@@ -59,6 +59,7 @@ python scripts/ipc_writer_reference.py
 python scripts/ipc_dictionary_writer_reference.py
 python scripts/ipc_list_writer_reference.py
 python scripts/ipc_struct_writer_reference.py
+python scripts/ipc_map_writer_reference.py
 python scripts/ipc_writer_roundtrip.py
 ```
 
@@ -78,6 +79,8 @@ File・Stream Writer は、既存のスカラー型を葉に持つトップレ�
 List のオフセットは選択した子の範囲に合わせて振り直す。
 各階層の validity、NULL の親に隠れた物理値、フィールド順とメタデータを保持する。
 子のない Struct も行数と NULL を保持する。
+トップレベルの標準 Map は、32 ビットの Map オフセット、Utf8 キー、既存のスカラー値に対応する。
+Map の `keys_sorted` と entries、key、value のフィールド定義を保持し、NULL の親が参照する範囲も含めて entries と key の物理的な NULL を拒否する。
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。

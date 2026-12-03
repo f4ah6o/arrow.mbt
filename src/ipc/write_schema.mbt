@@ -129,6 +129,11 @@ fn WireBytes::write_type(
       self.put(table.slots[0], 2, write_time_unit(unit))
       table
     }
+    Map(_, keys_sorted) => {
+      let table = self.table([1])
+      self.put(table.slots[0], 1, if keys_sorted { 1L } else { 0L })
+      table
+    }
     _ => self.table([])
   }
 }
@@ -179,6 +184,17 @@ fn check_writer_schema(
       }
       Struct(leaves) =>
         fields_left -= writer_scalar_fields(leaves, 2, fields_left, limits)
+      Map(entries, _) => {
+        field.data_type.validate()
+        guard entries.data_type is Struct([key, value]) else {
+          raise @arrow.Invalid("IPC writer Map requires key and value fields")
+        }
+        if key.data_type != Utf8 {
+          raise @arrow.Unsupported("IPC writer Map requires Utf8 keys")
+        }
+        ignore(write_type_tag(value.data_type))
+        fields_left -= writer_field_count(3, 3, fields_left, limits)
+      }
       _ => ()
     }
   }
@@ -228,6 +244,7 @@ fn WireBytes::write_field(
   let tag = match kind {
     List(_) => 12L
     Struct(_) => 13L
+    Map(_, _) => 17L
     _ => write_type_tag(kind)
   }
   let item = self.table([
@@ -240,7 +257,7 @@ fn WireBytes::write_field(
     } else {
       0
     },
-    if kind is (List(_) | Struct(_)) {
+    if kind is (List(_) | Struct(_) | Map(_, _)) {
       4
     } else {
       0
@@ -266,7 +283,7 @@ fn WireBytes::write_field(
     self.link(encoding.slots[1], index_type.pos)
     self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
   }
-  if kind is (List(_) | Struct(_)) {
+  if kind is (List(_) | Struct(_) | Map(_, _)) {
     let fields = kind.children()
     let children = self.vector(fields.length(), 4, 4)
     self.link(item.slots[5], children)

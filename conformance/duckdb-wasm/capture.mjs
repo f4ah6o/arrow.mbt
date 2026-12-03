@@ -8,12 +8,12 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-const fixtures = new Map([['--list', 'list'], ['--struct', 'struct'], ['--nested', 'nested']]);
+const fixtures = new Map([['--list', 'list'], ['--struct', 'struct'], ['--nested', 'nested'], ['--map', 'map']]);
 const fixtureName = fixtures.get(args[0]);
 if (fixtureName) args.shift();
 const [dependencies, output, ...extra] = args;
 if (!dependencies || dependencies.startsWith('--') || extra.length) {
-  throw new Error('usage: node capture.mjs [--list|--struct|--nested] <npm-project-directory> [new-output-file]');
+  throw new Error('usage: node capture.mjs [--list|--struct|--nested|--map] <npm-project-directory> [new-output-file]');
 }
 
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));
@@ -95,7 +95,7 @@ async function capture(origin, repeats) {
 
 try {
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const [first, repeated] = fixtureName === 'nested'
+  const [first, repeated] = fixtureName === 'nested' || fixtureName === 'map'
     ? [...await capture(origin, 1), ...await capture(origin, 1)]
     : await capture(origin, 2);
   const fixture = await readFile(new URL(`./${fixtureName ?? 'ordered-query'}.arrows`, import.meta.url));
