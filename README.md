@@ -74,9 +74,10 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 結果はローカルでは `.conformance/ipc-writer-roundtrip/`、CI ではターゲット別の `writer-roundtrip-*` に記録する。
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
 
-File・Stream Writer は、既存のスカラー型を子に持つトップレベルの標準 List と Struct に対応する。
-Struct は親と子の validity、親の NULL に隠れた子の物理値、フィールド順とメタデータを保持する。
-子のない Struct も親の行数と NULL を保持する。
+File・Stream Writer は、既存のスカラー型を葉に持つトップレベルの標準 List、Struct、List<Struct> に対応する。
+List のオフセットは選択した子の範囲に合わせて振り直す。
+各階層の validity、NULL の親に隠れた物理値、フィールド順とメタデータを保持する。
+子のない Struct も行数と NULL を保持する。
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。

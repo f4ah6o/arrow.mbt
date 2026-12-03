@@ -119,7 +119,6 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
   let leaf = @arrow.Field::new("leaf", Integer(Int8))
   let nested : Array[@arrow.DataType] = [
     List(leaf),
-    Struct([leaf]),
     LargeList(leaf),
     ListView(leaf),
     LargeListView(leaf),
@@ -150,7 +149,7 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
       (Ok(write_file(schema, [])) catch { error => Err(error) })
       is Err(Unsupported(_)),
     )
-    if !(leaf_type is (List(_) | Struct(_) | Dictionary(_, _, _))) {
+    if !(leaf_type is (List(_) | Dictionary(_, _, _))) {
       let schema = @arrow.Schema::new([@arrow.Field::new("outer", leaf_type)])
       assert_true(
         (Ok(write_stream(schema, [])) catch { error => Err(error) })

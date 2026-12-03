@@ -8,12 +8,12 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-const fixtures = new Map([['--list', 'list'], ['--struct', 'struct']]);
+const fixtures = new Map([['--list', 'list'], ['--struct', 'struct'], ['--nested', 'nested']]);
 const fixtureName = fixtures.get(args[0]);
 if (fixtureName) args.shift();
 const [dependencies, output, ...extra] = args;
 if (!dependencies || dependencies.startsWith('--') || extra.length) {
-  throw new Error('usage: node capture.mjs [--list|--struct] <npm-project-directory> [new-output-file]');
+  throw new Error('usage: node capture.mjs [--list|--struct|--nested] <npm-project-directory> [new-output-file]');
 }
 
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));
@@ -59,39 +59,48 @@ const server = createServer((request, response) => {
 });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
-let browser;
+async function capture(origin, repeats) {
+  const browser = await chromium.launch();
+  try {
+    assert.equal(browser.version(), provenance.chromium_version, 'Chromium version');
+    const page = await browser.newPage();
+    await page.goto(origin);
+    const { version, captures } = await page.evaluate(async ({ query, repeats }) => {
+      const { AsyncDuckDB, VoidLogger } = await import('/duckdb.mjs');
+      const worker = new Worker('/duckdb-browser-base.worker.js');
+      const db = new AsyncDuckDB(new VoidLogger(), worker);
+      try {
+        await db.instantiate(location.origin + '/duckdb-base.wasm');
+        const conn = await db.connect();
+        try {
+          const captures = [];
+          for (let i = 0; i < repeats; i++) {
+            const raw = await conn.useUnsafe((bindings, id) => bindings.runQuery(id, query));
+            captures.push(Array.from(raw));
+          }
+          return { version: await db.getVersion(), captures };
+        } finally {
+          await conn.close();
+        }
+      } finally {
+        await db.terminate();
+      }
+    }, { query: sql.toString('utf8'), repeats });
+    assert.equal(version, producer.duckdb_version);
+    return captures.map((bytes) => Buffer.from(bytes));
+  } finally {
+    await browser.close();
+  }
+}
+
 try {
   const origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch();
-  assert.equal(browser.version(), provenance.chromium_version, 'Chromium version');
-  const page = await browser.newPage();
-  await page.goto(origin);
-  const { version, captures } = await page.evaluate(async (query) => {
-    const { AsyncDuckDB, VoidLogger } = await import('/duckdb.mjs');
-    const worker = new Worker('/duckdb-browser-base.worker.js');
-    const db = new AsyncDuckDB(new VoidLogger(), worker);
-    try {
-      await db.instantiate(location.origin + '/duckdb-base.wasm');
-      const conn = await db.connect();
-      try {
-        const captures = [];
-        for (let i = 0; i < 2; i++) {
-          const raw = await conn.useUnsafe((bindings, id) => bindings.runQuery(id, query));
-          captures.push(Array.from(raw));
-        }
-        return { version: await db.getVersion(), captures };
-      } finally {
-        await conn.close();
-      }
-    } finally {
-      await db.terminate();
-    }
-  }, sql.toString('utf8'));
-  assert.equal(version, producer.duckdb_version);
+  const [first, repeated] = fixtureName === 'nested'
+    ? [...await capture(origin, 1), ...await capture(origin, 1)]
+    : await capture(origin, 2);
   const fixture = await readFile(new URL(`./${fixtureName ?? 'ordered-query'}.arrows`, import.meta.url));
   assert.equal(fixture.length, expected.payload_bytes);
   assert.equal(hash(fixture), expected.payload_sha256, 'repository fixture SHA-256');
-  const [first, repeated] = captures.map((bytes) => Buffer.from(bytes));
   for (const payload of [first, repeated]) {
     assert.equal(payload.length, expected.payload_bytes);
     assert.equal(payload.subarray(0, 4).toString('hex'), 'ffffffff', 'IPC Stream marker');
@@ -113,11 +122,7 @@ try {
   }
   if (output) await writeFile(output, first, { flag: 'wx' });
   const representation = fixtureName === 'struct' ? 'canonicalized' : 'raw';
-  console.log(`DuckDB-Wasm ${version}: reproduced ${first.length} ${representation} IPC Stream bytes`);
+  console.log(`DuckDB-Wasm ${producer.duckdb_version}: reproduced ${first.length} ${representation} IPC Stream bytes`);
 } finally {
-  try {
-    await browser?.close();
-  } finally {
-    await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
-  }
+  await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
 }

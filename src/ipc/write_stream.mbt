@@ -25,17 +25,10 @@ fn WriteBatch::bitmap(
   validity : Bool,
 ) -> Int64 raise @arrow.ArrowError {
   let offset = self.body.bytes.length()
-  let mut unset = 0L
+  let unset = if validity { bitmap_null_count(bits, start, length) } else { 0L }
   match bits {
     None => ()
-    Some(bits) => {
-      if validity {
-        for i in 0L..<length {
-          if bits.get(start + i) != Some(true) {
-            unset += 1L
-          }
-        }
-      }
+    Some(bits) =>
       if !validity || unset != 0L {
         let size = ((length + 7L) / 8L).to_int()
         ignore(self.body.reserve(size))
@@ -47,12 +40,28 @@ fn WriteBatch::bitmap(
           }
         }
       }
-    }
   }
   self.buffers.push(
     (offset.to_int64(), (self.body.bytes.length() - offset).to_int64()),
   )
   self.body.align(8)
+  unset
+}
+
+///|
+fn bitmap_null_count(
+  bits : @arrow.Bitmap?,
+  start : Int64,
+  length : Int64,
+) -> Int64 {
+  let mut unset = 0L
+  if bits is Some(bits) {
+    for i in 0L..<length {
+      if bits.get(start + i) != Some(true) {
+        unset += 1L
+      }
+    }
+  }
   unset
 }
 
@@ -257,8 +266,14 @@ fn WireBytes::write_batch_frame(
   is_delta~ : Bool = false,
   body_limit~ : Int32 = output.limit,
 ) -> WrittenBlock raise @arrow.ArrowError {
+  let available = output.limit - output.bytes.length()
+  if columns
+    .iter()
+    .any(column => column.data_type is List({ data_type: Struct(_), .. })) {
+    preflight_list_struct_batch(columns, limits, available)
+  }
   let data = {
-    body: WireBytes::new(body_limit.min(output.limit - output.bytes.length())),
+    body: WireBytes::new(body_limit.min(available)),
     nodes: [],
     buffers: [],
   }
@@ -344,6 +359,19 @@ fn dictionary_delta_cost(
 }
 
 ///|
+fn writer_remaining_values(
+  remaining : Int64,
+  length : Int64,
+  count : Int64,
+) -> Int64 raise @arrow.ArrowError {
+  // Check before multiplying, since bufferless children can have huge lengths.
+  if count != 0L && length > remaining / count {
+    raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+  }
+  remaining - length * count
+}
+
+///|
 fn WireBytes::write_batches(
   output : WireBytes,
   schema : @arrow.Schema,
@@ -401,19 +429,22 @@ fn WireBytes::write_batches(
       match column.data_type {
         List(_) => {
           let (_, length) = list_child_range(column)
-          if length > values_left {
-            raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+          let element = column.children[0]
+          let descendants = if element.data_type is Struct(_) {
+            1L + element.children.length().to_int64()
+          } else {
+            1L
           }
-          values_left -= length
+          values_left = writer_remaining_values(
+            values_left, length, descendants,
+          )
         }
-        Struct(_) => {
-          let count = column.children.length().to_int64()
-          // Check before multiplying, since a bufferless child can have a huge length.
-          if count != 0L && rows > values_left / count {
-            raise @arrow.LimitExceeded("IPC writer batch row or value limit")
-          }
-          values_left -= rows * count
-        }
+        Struct(_) =>
+          values_left = writer_remaining_values(
+            values_left,
+            rows,
+            column.children.length().to_int64(),
+          )
         _ => ()
       }
     }
@@ -482,7 +513,8 @@ fn new_ipc_output() -> WireBytes {
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
-/// excluding BinaryView and Utf8View, and top-level List and Struct of these scalars.
+/// excluding BinaryView and Utf8View, and top-level List, Struct and List of Struct
+/// with these scalar leaves.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
 /// dependent record batch.
