@@ -158,14 +158,96 @@ fn WireBytes::write_metadata(
 }
 
 ///|
+fn check_writer_schema(
+  schema : @arrow.Schema,
+  limits : ReadLimits,
+) -> Unit raise @arrow.ArrowError {
+  let mut fields_left = limits.max_fields
+  for field in schema.fields {
+    if fields_left == 0 || limits.max_depth < 1 {
+      raise @arrow.LimitExceeded("IPC writer field or depth limit")
+    }
+    fields_left -= 1
+    if field.data_type is List(child) {
+      if fields_left == 0 || limits.max_depth < 2 {
+        raise @arrow.LimitExceeded("IPC writer field or depth limit")
+      }
+      fields_left -= 1
+      // The scalar tag check rejects all nested and dictionary children.
+      ignore(write_type_tag(child.data_type))
+    }
+  }
+}
+
+///|
+fn WireBytes::write_field(
+  self : WireBytes,
+  field : @arrow.Field,
+  index : Int32,
+  limits : ReadLimits,
+) -> Int32 raise @arrow.ArrowError {
+  let (kind, dictionary) = match field.data_type {
+    Dictionary(indices, Utf8, ordered) =>
+      (@arrow.Utf8, Some((indices, ordered)))
+    Dictionary(_, _, _) =>
+      raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
+    other => (other, None)
+  }
+  let tag = if kind is List(_) { 12L } else { write_type_tag(kind) }
+  let item = self.table([
+    4,
+    1,
+    1,
+    4,
+    if dictionary is Some(_) {
+      4
+    } else {
+      0
+    },
+    if kind is List(_) {
+      4
+    } else {
+      0
+    },
+    if field.metadata.is_empty() {
+      0
+    } else {
+      4
+    },
+  ])
+  self.put(item.slots[1], 1, if field.nullable { 1L } else { 0L })
+  self.put(item.slots[2], 1, tag)
+  let name = self.string(@utf8.encode(field.name[:]))
+  self.link(item.slots[0], name)
+  let kind_table = self.write_type(kind)
+  self.link(item.slots[3], kind_table.pos)
+  if dictionary is Some((indices, ordered)) {
+    let encoding = self.table([8, 4, 1])
+    self.link(item.slots[4], encoding.pos)
+    // The field position is also the ID in its DictionaryBatch.
+    self.put(encoding.slots[0], 8, index.to_int64())
+    let index_type = self.write_type(Integer(indices))
+    self.link(encoding.slots[1], index_type.pos)
+    self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
+  }
+  if kind is List(child) {
+    let children = self.vector(1, 4, 4)
+    self.link(item.slots[5], children)
+    self.link(children + 4, self.write_field(child, index, limits))
+  }
+  if !field.metadata.is_empty() {
+    let metadata = self.write_metadata(field.metadata, limits.max_fields)
+    self.link(item.slots[6], metadata)
+  }
+  item.pos
+}
+
+///|
 fn WireBytes::write_schema(
   self : WireBytes,
   schema : @arrow.Schema,
   limits : ReadLimits,
 ) -> Int32 raise @arrow.ArrowError {
-  if schema.fields.length() > limits.max_fields {
-    raise @arrow.LimitExceeded("IPC writer field limit")
-  }
   let table = self.table([0, 4, if schema.metadata.is_empty() { 0 } else { 4 }])
   let fields = self.vector(schema.fields.length(), 4, 4)
   self.link(table.slots[1], fields)
@@ -174,51 +256,8 @@ fn WireBytes::write_schema(
     self.link(table.slots[2], metadata)
   }
   for index, field in schema.fields {
-    let (kind, dictionary) = match field.data_type {
-      Dictionary(indices, Utf8, ordered) =>
-        (@arrow.Utf8, Some((indices, ordered)))
-      Dictionary(_, _, _) =>
-        raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
-      other => (other, None)
-    }
-    let tag = write_type_tag(kind)
-    let item = self.table([
-      4,
-      1,
-      1,
-      4,
-      if dictionary is Some(_) {
-        4
-      } else {
-        0
-      },
-      0,
-      if field.metadata.is_empty() {
-        0
-      } else {
-        4
-      },
-    ])
-    self.link(fields + 4 + 4 * index, item.pos)
-    self.put(item.slots[1], 1, if field.nullable { 1L } else { 0L })
-    self.put(item.slots[2], 1, tag)
-    let name = self.string(@utf8.encode(field.name[:]))
-    self.link(item.slots[0], name)
-    let kind_table = self.write_type(kind)
-    self.link(item.slots[3], kind_table.pos)
-    if dictionary is Some((indices, ordered)) {
-      let encoding = self.table([8, 4, 1])
-      self.link(item.slots[4], encoding.pos)
-      // The field position is also the ID in its DictionaryBatch.
-      self.put(encoding.slots[0], 8, index.to_int64())
-      let index_type = self.write_type(Integer(indices))
-      self.link(encoding.slots[1], index_type.pos)
-      self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
-    }
-    if !field.metadata.is_empty() {
-      let metadata = self.write_metadata(field.metadata, limits.max_fields)
-      self.link(item.slots[6], metadata)
-    }
+    let item = self.write_field(field, index, limits)
+    self.link(fields + 4 + 4 * index, item)
   }
   table.pos
 }

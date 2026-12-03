@@ -41,10 +41,15 @@ EXPECTED = {
 }
 
 
-def load_payload():
+def load_payload(*, list_fixture=False):
     provenance = json.loads((FIXTURE / "provenance.json").read_text(encoding="utf-8"))
-    sql = (FIXTURE / "query.sql").read_bytes()
-    payload = (FIXTURE / "ordered-query.arrows").read_bytes()
+    if list_fixture:
+        provenance.update(json.loads((FIXTURE / "list-provenance.json").read_text(encoding="utf-8")))
+        sql = (FIXTURE / "list.sql").read_bytes()
+        payload = (FIXTURE / "list.arrows").read_bytes()
+    else:
+        sql = (FIXTURE / "query.sql").read_bytes()
+        payload = (FIXTURE / "ordered-query.arrows").read_bytes()
     if hashlib.sha256(sql).hexdigest() != provenance["sql_sha256"]:
         raise ValueError("DuckDB-Wasm fixture SQL differs from the captured query")
     if (len(payload) != provenance["payload_bytes"]
