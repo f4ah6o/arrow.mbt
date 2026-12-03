@@ -1,0 +1,9 @@
+{
+  "sql_sha256": "fcc5ea78b18a96328b8ad5f583ed6bb1a18dd1b59311c2b4d3483d75b5fda84e",
+  "payload_bytes": 744,
+  "payload_sha256": "cdba2bc801a8643424bfceadde25fdf5fd6041d062111a5f6465d8db29be43f3",
+  "zeroed_null_value_bytes": [
+    680,
+    696
+  ]
+}

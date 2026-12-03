@@ -164,6 +164,12 @@ fn WriteBatch::column(
       ignore(self.offsets(column, 4, first))
       self.column(column.children[0].slice(first, length))
     }
+    Struct(_) =>
+      for child in column.children {
+        // The parent offset is relative to each child's logical view.
+        // Each child writes its own validity, including slots hidden by the parent.
+        self.column(child.slice(column.offset, length))
+      }
     _ => {
       let width = write_fixed_width(kind)
       let data = column.buffers[0].slice(
@@ -388,16 +394,28 @@ fn WireBytes::write_batches(
     }
     let mut values_left = limits.max_values_per_batch
     for column in batch.columns {
-      let child_length = if column.data_type is List(_) {
-        list_child_range(column).1
-      } else {
-        0L
-      }
-      let values = rows + child_length
-      if values > values_left {
+      if rows > values_left {
         raise @arrow.LimitExceeded("IPC writer batch row or value limit")
       }
-      values_left -= values
+      values_left -= rows
+      match column.data_type {
+        List(_) => {
+          let (_, length) = list_child_range(column)
+          if length > values_left {
+            raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+          }
+          values_left -= length
+        }
+        Struct(_) => {
+          let count = column.children.length().to_int64()
+          // Check before multiplying, since a bufferless child can have a huge length.
+          if count != 0L && rows > values_left / count {
+            raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+          }
+          values_left -= rows * count
+        }
+        _ => ()
+      }
     }
     batch.validate_full()
     for index in dictionary_fields {
@@ -464,7 +482,7 @@ fn new_ipc_output() -> WireBytes {
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
-/// excluding BinaryView and Utf8View, and top-level List of these scalars.
+/// excluding BinaryView and Utf8View, and top-level List and Struct of these scalars.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
 /// dependent record batch.

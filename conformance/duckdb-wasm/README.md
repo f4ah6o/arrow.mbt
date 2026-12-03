@@ -23,13 +23,21 @@ python scripts/duckdb_wasm_reference.py
 `python scripts/ipc_list_writer_reference.py` で、生バイト列から File と Stream に書き戻し、
 スキーマ、行順、BIGINT の精度、NULL 要素、空リスト、NULL リストを PyArrow で照合する。
 
-## 生バイト列の再採取
+`struct.arrows` は、同じワーカーで [struct.sql](struct.sql) を実行して採取した 744 バイトの IPC Stream を正規化したもの。
+子フィールド `details.number` 自身の妥当性ビットが NULL を示す 2 行は、その値バッファの内容が未規定のため、採取時に該当する 16 バイトだけをゼロにする。
+採取スクリプトは、親と子の妥当性ビットと対象範囲外の全バイトが固定サンプルに一致することを確認してから正規化する。
+有効な子の値は、親が NULL の場合でも変更しない。再エンコードはせず、既存 2 サンプルは生バイト列のまま保持する。
+SQL と正規化後のハッシュ、ゼロにした範囲は [struct-provenance.json](struct-provenance.json) に記録する。
+`python scripts/ipc_struct_writer_reference.py` で File と Stream に書き戻し、
+フィールド順、BIGINT の精度、日本語、空文字、子の NULL と親の NULL を PyArrow で照合する。
+
+## IPC の再採取
 
 Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。
 固定版 Playwright が用意する Chromium は、簡易 HTTP サーバーのループバック
 アドレスだけでローカルの SQL と Wasm を実行する。
 DuckDB-Wasm 配布アセット、SQL、出力のハッシュは [provenance.json](provenance.json)
-に記録する。再採取の結果は固定サンプルとバイト単位で一致しなければ失敗する。
+に記録する。再採取の結果は、Struct の場合は上記の正規化後に、固定サンプルとバイト単位で一致しなければ失敗する。
 
 ```sh
 deps=$(mktemp -d)
@@ -38,7 +46,8 @@ npm install --prefix "$deps" --ignore-scripts --no-audit --no-fund --save-exact 
 "$deps/node_modules/.bin/playwright" install chromium
 node conformance/duckdb-wasm/capture.mjs "$deps"
 node conformance/duckdb-wasm/capture.mjs --list "$deps"
+node conformance/duckdb-wasm/capture.mjs --struct "$deps"
 ```
 
-依存ディレクトリの後に新規ファイルのパスを指定すると、検証済みのバイト列も保存される。
-CI は収録済みの 608 バイトと 624 バイトの入力を使い、検証時に DuckDB-Wasm や Chromium を必要としない。
+依存ディレクトリの後に新規ファイルのパスを指定すると、採取した生バイト列も保存される。
+CI は収録済みの 608、624、744 バイトの入力を使い、検証時に DuckDB-Wasm や Chromium を必要としない。

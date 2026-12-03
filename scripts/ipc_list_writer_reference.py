@@ -138,7 +138,7 @@ def main():
     if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
         raise SystemExit(f"expected MoonBit compiler {MOONC_VERSION}")
     schema, batches = pyarrow_fixture()
-    duckdb = load_payload(list_fixture=True)
+    duckdb = load_payload(fixture="list")
     for target in ((args.target,) if args.target else TARGETS):
         verify(target, schema, batches, duckdb)
 

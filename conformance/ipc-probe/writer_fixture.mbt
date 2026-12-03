@@ -12,6 +12,9 @@ fn writer_column(
 
 ///|
 fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
+  if name == "struct" || name == "file-struct" {
+    return writer_struct_fixture(name == "file-struct")
+  }
   if name == "fixed" || name == "file-fixed" {
     return writer_fixed_fixture(name == "file-fixed")
   }

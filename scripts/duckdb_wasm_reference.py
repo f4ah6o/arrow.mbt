@@ -41,15 +41,12 @@ EXPECTED = {
 }
 
 
-def load_payload(*, list_fixture=False):
+def load_payload(*, fixture=None):
     provenance = json.loads((FIXTURE / "provenance.json").read_text(encoding="utf-8"))
-    if list_fixture:
-        provenance.update(json.loads((FIXTURE / "list-provenance.json").read_text(encoding="utf-8")))
-        sql = (FIXTURE / "list.sql").read_bytes()
-        payload = (FIXTURE / "list.arrows").read_bytes()
-    else:
-        sql = (FIXTURE / "query.sql").read_bytes()
-        payload = (FIXTURE / "ordered-query.arrows").read_bytes()
+    if fixture is not None:
+        provenance.update(json.loads((FIXTURE / f"{fixture}-provenance.json").read_text(encoding="utf-8")))
+    sql = (FIXTURE / f"{fixture or 'query'}.sql").read_bytes()
+    payload = (FIXTURE / f"{fixture or 'ordered-query'}.arrows").read_bytes()
     if hashlib.sha256(sql).hexdigest() != provenance["sql_sha256"]:
         raise ValueError("DuckDB-Wasm fixture SQL differs from the captured query")
     if (len(payload) != provenance["payload_bytes"]
@@ -58,6 +55,13 @@ def load_payload(*, list_fixture=False):
     if (provenance["format"] != "stream"
             or not payload.startswith(CONTINUATION) or not payload.endswith(EOS)):
         raise ValueError("expected the captured Arrow IPC Stream, not an Arrow IPC File")
+    if fixture == "struct" and (
+        provenance["zeroed_null_value_bytes"] != [680, 696]
+        or payload[656] & 7 != 0b011
+        or payload[664] & 7 != 0b001
+        or payload[680:696] != bytes(16)
+    ):
+        raise ValueError("Struct fixture null backing canonicalization differs")
     return payload
 
 
