@@ -7,16 +7,22 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 
-const [dependencies, output, ...extra] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const list = args[0] === '--list';
+if (list) args.shift();
+const [dependencies, output, ...extra] = args;
 if (!dependencies || extra.length) {
-  throw new Error('usage: node capture.mjs <npm-project-directory> [new-output-file]');
+  throw new Error('usage: node capture.mjs [--list] <npm-project-directory> [new-output-file]');
 }
 
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));
 const { producer } = provenance;
+const expected = list
+  ? JSON.parse(await readFile(new URL('./list-provenance.json', import.meta.url), 'utf8'))
+  : provenance;
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const sql = await readFile(new URL('./query.sql', import.meta.url));
-assert.equal(hash(sql), provenance.sql_sha256, 'query.sql SHA-256');
+const sql = await readFile(new URL(list ? './list.sql' : './query.sql', import.meta.url));
+assert.equal(hash(sql), expected.sql_sha256, 'SQL SHA-256');
 
 const dependenciesRequire = createRequire(join(resolve(dependencies), 'package.json'));
 const { build } = dependenciesRequire('esbuild');
@@ -83,11 +89,11 @@ try {
   assert.equal(version, producer.duckdb_version);
   const [first, repeated] = captures.map((bytes) => Buffer.from(bytes));
   assert.ok(first.equals(repeated), 'repeated DuckDB-Wasm query emitted different bytes');
-  assert.equal(first.length, provenance.payload_bytes);
-  assert.equal(hash(first), provenance.payload_sha256, 'captured IPC SHA-256');
+  assert.equal(first.length, expected.payload_bytes);
+  assert.equal(hash(first), expected.payload_sha256, 'captured IPC SHA-256');
   assert.equal(first.subarray(0, 4).toString('hex'), 'ffffffff', 'IPC Stream marker');
   assert.equal(first.subarray(-8).toString('hex'), 'ffffffff00000000', 'IPC Stream end marker');
-  const fixture = await readFile(new URL('./ordered-query.arrows', import.meta.url));
+  const fixture = await readFile(new URL(list ? './list.arrows' : './ordered-query.arrows', import.meta.url));
   assert.ok(first.equals(fixture), 'captured IPC differs from the repository fixture');
   if (output) await writeFile(output, first, { flag: 'wx' });
   console.log(`DuckDB-Wasm ${version}: reproduced ${first.length} raw IPC Stream bytes`);

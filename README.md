@@ -57,6 +57,7 @@ python scripts/ipc_reader_conformance.py --check
 python scripts/duckdb_wasm_reference.py
 python scripts/ipc_writer_reference.py
 python scripts/ipc_dictionary_writer_reference.py
+python scripts/ipc_list_writer_reference.py
 python scripts/ipc_writer_roundtrip.py
 ```
 
@@ -71,6 +72,9 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 4 ターゲットとも Reader 成功 10 件、Writer 書き戻し成功 6 件、旧データの値制約に対する規定どおりの拒否 4 件。
 結果はローカルでは `.conformance/ipc-writer-roundtrip/`、CI ではターゲット別の `writer-roundtrip-*` に記録する。
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
+
+File・Stream Writer は、既存のスカラー型を要素とするトップレベルの標準 List に対応する。
+PyArrow が生成した入力と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
 同じ検証で、PyArrow が実際に出力した辞書差分を Stream Reader が読み取り、File Reader が拒否することも確認する。

@@ -57,39 +57,66 @@ fn WriteBatch::bitmap(
 }
 
 ///|
-fn WriteBatch::variable(
+fn array_offset(
+  column : @arrow.ArrayData,
+  index : Int64,
+  width : Int32,
+) -> Int64 raise @arrow.ArrowError {
+  signed(
+    column.buffers[0],
+    ((column.offset + index) * width.to_int64()).to_int(),
+    width,
+  )
+}
+
+///|
+// A zero-row view can legally have an empty offsets buffer.
+fn list_child_range(
+  column : @arrow.ArrayData,
+) -> (Int64, Int64) raise @arrow.ArrowError {
+  if column.length == 0L {
+    (0L, 0L)
+  } else {
+    let first = array_offset(column, 0L, 4)
+    (first, array_offset(column, column.length, 4) - first)
+  }
+}
+
+///|
+fn WriteBatch::offsets(
   self : WriteBatch,
   column : @arrow.ArrayData,
   width : Int32,
-) -> Unit raise @arrow.ArrowError {
-  let offsets = column.buffers[0]
-  let data = column.buffers[1]
+  first : Int64,
+) -> Int64 raise @arrow.ArrowError {
   let start = self.body.bytes.length()
   self.body.number(width, 0L)
-  if column.length == 0L {
-    self.buffers.push((start.to_int64(), width.to_int64()))
-    self.body.align(8)
-    self.body_buffer(b""[:])
-    return
-  }
-  let byte_offset = column.offset * width.to_int64()
-  let first = signed(offsets, byte_offset.to_int(), width)
   let mut last = first
   for index in 1L..<=column.length {
-    last = signed(
-      offsets,
-      (byte_offset + index * width.to_int64()).to_int(),
-      width,
-    )
+    last = array_offset(column, index, width)
     self.body.number(width, last - first)
   }
   self.buffers.push(
     (start.to_int64(), (self.body.bytes.length() - start).to_int64()),
   )
   self.body.align(8)
-  self.body_buffer(
-    data.slice(first.to_int(), (last - first).to_int()).as_bytes_view(),
-  )
+  last - first
+}
+
+///|
+fn WriteBatch::variable(
+  self : WriteBatch,
+  column : @arrow.ArrayData,
+  width : Int32,
+) -> Unit raise @arrow.ArrowError {
+  let first = if column.length == 0L {
+    0L
+  } else {
+    array_offset(column, 0L, width)
+  }
+  let size = self.offsets(column, width, first)
+  let data = column.buffers[1].slice(first.to_int(), size.to_int())
+  self.body_buffer(data.as_bytes_view())
 }
 
 ///|
@@ -131,6 +158,12 @@ fn WriteBatch::column(
     }
     Binary | Utf8 => self.variable(column, 4)
     LargeBinary | LargeUtf8 => self.variable(column, 8)
+    List(_) => {
+      // Offsets are child-logical positions, even for slots hidden by a null parent.
+      let (first, length) = list_child_range(column)
+      ignore(self.offsets(column, 4, first))
+      self.column(column.children[0].slice(first, length))
+    }
     _ => {
       let width = write_fixed_width(kind)
       let data = column.buffers[0].slice(
@@ -313,6 +346,7 @@ fn WireBytes::write_batches(
   allow_replacement~ : Bool,
   emit_deltas~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
+  check_writer_schema(schema, limits)
   let dictionary_fields = []
   if !batches.is_empty() {
     for index, field in schema.fields {
@@ -349,9 +383,21 @@ fn WireBytes::write_batches(
       raise @arrow.Invalid("IPC writer batch schema differs from its container")
     }
     let rows = batch.num_rows
-    if rows > limits.max_rows ||
-      rows * batch.columns.length().to_int64() > limits.max_values_per_batch {
+    if rows > limits.max_rows {
       raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+    }
+    let mut values_left = limits.max_values_per_batch
+    for column in batch.columns {
+      let child_length = if column.data_type is List(_) {
+        list_child_range(column).1
+      } else {
+        0L
+      }
+      let values = rows + child_length
+      if values > values_left {
+        raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+      }
+      values_left -= values
     }
     batch.validate_full()
     for index in dictionary_fields {
@@ -418,7 +464,7 @@ fn new_ipc_output() -> WireBytes {
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
-/// excluding BinaryView and Utf8View.
+/// excluding BinaryView and Utf8View, and top-level List of these scalars.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
 /// dependent record batch.

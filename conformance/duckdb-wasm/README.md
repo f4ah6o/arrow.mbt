@@ -17,9 +17,15 @@ PyArrow と arrow.mbt の各ターゲットで同一の Stream を読み、SQL �
 python scripts/duckdb_wasm_reference.py
 ```
 
+`list.arrows` は、同じ固定版のワーカーで [list.sql](list.sql) を実行して採取した
+624 バイトの IPC Stream。SQL と出力のハッシュは [list-provenance.json](list-provenance.json)
+に記録し、DuckDB-Wasm と Chromium の指定は既存の `provenance.json` を共有する。
+`python scripts/ipc_list_writer_reference.py` で、生バイト列から File と Stream に書き戻し、
+スキーマ、行順、BIGINT の精度、NULL 要素、空リスト、NULL リストを PyArrow で照合する。
+
 ## 生バイト列の再採取
 
-Node.js 26 と npm を使い、リポジトリ直下で実行する。
+Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。
 固定版 Playwright が用意する Chromium は、簡易 HTTP サーバーのループバック
 アドレスだけでローカルの SQL と Wasm を実行する。
 DuckDB-Wasm 配布アセット、SQL、出力のハッシュは [provenance.json](provenance.json)
@@ -31,8 +37,8 @@ npm install --prefix "$deps" --ignore-scripts --no-audit --no-fund --save-exact 
   @duckdb/duckdb-wasm@1.33.1-dev115.0 apache-arrow@17.0.0 esbuild@0.28.2 playwright@1.65.2
 "$deps/node_modules/.bin/playwright" install chromium
 node conformance/duckdb-wasm/capture.mjs "$deps"
+node conformance/duckdb-wasm/capture.mjs --list "$deps"
 ```
 
-第 2 引数に新規ファイルのパスを指定すると、検証済みのバイト列も保存される。
-CI の読み取りテストは、収録済みの 608 バイトを使い、DuckDB-Wasm や Chromium を
-ダウンロードしない。
+依存ディレクトリの後に新規ファイルのパスを指定すると、検証済みのバイト列も保存される。
+CI は収録済みの 608 バイトと 624 バイトの入力を使い、検証時に DuckDB-Wasm や Chromium を必要としない。
