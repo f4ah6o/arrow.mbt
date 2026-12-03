@@ -169,7 +169,7 @@ def invoke(command, mode, file_format=None, payload=b"", timeout=TIMEOUT):
     if not isinstance(result, dict):
         raise RuntimeError(f"invalid probe response in {mode}")
     if result.get("kind") == "ok":
-        keys = {"read": {"data"}, "write": {"hex"}, "roundtrip": {"hex"},
+        keys = {"read": {"data"}, "read-lz4": {"data"}, "write": {"hex"}, "roundtrip": {"hex"},
                 "health": {"protocol"}, "regression": set()}[mode]
         if result.keys() != keys | {"kind"}:
             raise RuntimeError(f"invalid success response in {mode}")

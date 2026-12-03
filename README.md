@@ -18,6 +18,10 @@ moon test --target all
 
 `f4ah6o/arrow/ipc` の `read_stream` と `read_file` は IPC のバイト列からスキーマとバッチを返す。
 順次取得には `StreamReader`、バッチ番号での取得には `FileReader` を使える。 [製品 IPC の測定結果](IPC_READER_CONFORMANCE.md) [Reader の設計](ARCHITECTURE.md#arrow-004-の-ipc-reader)
+File と Stream の非圧縮および `LZ4_FRAME` バッファ圧縮を読み取れる。
+圧縮されたバッファのみ復号先を確保し、空のバッファと非圧縮扱いのバッファは元のバイト列を参照する。
+`ReadLimits.max_body_bytes` は、メッセージごとに格納サイズと圧縮バッファの復号後の合計サイズの両方を制限する。
+ZSTD と圧縮 Writer は未対応。 [LZ4 の設計と検証](ARCHITECTURE.md#arrow-010-の-lz4-ipc-reader)
 
 ## IPC Stream と File を書き出す
 

@@ -125,7 +125,7 @@ fn file_blocks(
 }
 
 ///|
-/// File reader with a footer index and zero-copy record batch access.
+/// File reader with a footer index. Uncompressed buffers can borrow input bytes.
 pub struct FileReader {
   schema : @arrow.Schema
   metadata : ReadOnlyArray[@arrow.KeyValue]

@@ -1,4 +1,7 @@
 import {
   "f4ah6o/arrow",
+  "gaato/lz4",
   "moonbitlang/core/encoding/utf8",
 }
+
+supported_targets = "js + native + wasm + wasm-gc"
