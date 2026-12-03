@@ -158,9 +158,9 @@ fn run(input : Bytes, format : String, mode : String) -> Json {
   match decoded {
     Err(error) => error_json(error, "decode")
     Ok(data) => {
-      // Keep the zero-copy gate for all existing callers. Only the specific
-      // LZ4 conformance cases may own decompressed buffers.
-      if mode != "read-lz4" {
+      // Keep the zero-copy gate for callers outside the compressed fixtures.
+      let compressed = mode == "read-lz4" || mode == "read-zstd"
+      if !compressed {
         for batch in data.batches {
           for column in batch.columns {
             check_shared(input, column)
@@ -168,7 +168,7 @@ fn run(input : Bytes, format : String, mode : String) -> Json {
         }
       }
       try {
-        if mode == "regression" || mode == "read-lz4" {
+        if mode == "regression" || compressed {
           for batch in data.batches {
             batch.validate_full()
           }
@@ -203,6 +203,7 @@ fn main {
   let start = if args[1] == "health" ||
     args[1] == "read" ||
     args[1] == "read-lz4" ||
+    args[1] == "read-zstd" ||
     args[1] == "write" ||
     args[1] == "roundtrip" ||
     args[1] == "regression" {

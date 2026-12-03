@@ -238,8 +238,9 @@ View、ネスト型、辞書、圧縮の未対応範囲は、利用経路に必�
 
 ## ARROW-010 の LZ4 IPC Reader
 
-[Arrow の Message.fbs](https://github.com/apache/arrow/blob/main/format/Message.fbs) で定義される
-`BodyCompression` の `LZ4_FRAME` / `BUFFER` を、File と Stream の共有バッチデコーダーで扱う。
+[Arrow の Message.fbs](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/format/Message.fbs) で定義される
+`BodyCompression` の `BUFFER` 方式を、File と Stream の共有バッチデコーダーで扱う。
+`LZ4_FRAME` と `ZSTD` は同じメタデータの判定とサイズの事前検査を通る。
 Wire のサイズ制限に加え、RecordBatch または DictionaryBatch の全バッファについて
 復号後のサイズを事前合算し、`ReadLimits.max_body_bytes` を超える場合は出力を確保する前に
 `LimitExceeded` を返す。この上限はメッセージ単位で、File または Stream 全体の保持量を制限しない。
@@ -248,7 +249,7 @@ Wire のサイズ制限に加え、RecordBatch または DictionaryBatch の全�
 他は長さプレフィックスを出力上限とし、LZ4 の通常フレームがちょうど 1 個で、
 出力長と消費入力長が宣言に一致する場合のみ採用する。
 不正なチェックサム、破損、途中打ち切り、余分なバイトと長さ不一致は `Invalid`。
-ZSTD と未対応の圧縮方式は従来どおり `Unsupported`。Writer は非圧縮のまま。
+未対応の圧縮方式やコーデックは `Unsupported`。
 
 LZ4 には [gaato/lz4 0.1.1](https://mooncakes.io/docs/gaato/lz4@0.1.1) のストリーミング
 `Decoder(until=EndOfMember)` を使う。Native、JS、Wasm、Wasm GC で動作し、
@@ -265,3 +266,24 @@ LZ4 には [gaato/lz4 0.1.1](https://mooncakes.io/docs/gaato/lz4@0.1.1) のス�
 公式コーパスでは通常の LZ4 と、非圧縮扱いのバッファを含む LZ4 について、それぞれ File / Stream
 を PyArrow と照合する。追加の製品テストでは既定設定で生成した PyArrow Feather V2 の
 実際の LZ4 フレームを確認し、非圧縮出力と同じ値・スキーマに復号されることを確認する。
+
+## ARROW-011 の ZSTD IPC Reader
+
+[gaato/zstd 0.6.1](https://mooncakes.io/docs/gaato/zstd@0.6.1) のストリーミング
+`Decoder(until=EndOfInput, max_window_bits=27)` に固定長の出力を渡す。
+ZSTD の参照デコーダーの既定値に合わせ、履歴バッファを拡張する前に各フレームの
+ウィンドウを検査する。128 MiB を超える場合は `LimitExceeded` を返す。
+出力長は IPC のプレフィックスと一致し、入力は末尾まで消費される必要がある。
+ZSTD は複数の通常フレームを連結でき、正規のスキップ可能フレームも消費する。
+チェックサムがあれば検証する。破損、切り詰め、余分なバイト、長さ不一致は `Invalid`。
+外部の ZSTD 圧縮辞書を要求するフレームは `Unsupported`。
+
+Mooncakes の配布 ZIP の SHA-256 は
+`d7c6532d73060d1c3579b8df4f5e615a2892bffed6c0918e0994e9ab46a7821a`。
+パッケージは Apache-2.0。
+同梱の `NOTICE` は、上流のテストベクトルと一部のエンコーダー実装に
+BSD ライセンスが適用されることを記録している。
+Reader はデコーダーを使用し、`gaato/codec 0.1.2` と `gaato/codec_bytes 0.1.3` は LZ4 と共有する。
+
+公式コーパスの ZSTD 4 件に加え、PyArrow 26.0.1 で ZSTD を明示した Feather V2 File と
+IPC Stream を生成する。コーデックと実フレームを確認し、非圧縮出力と値・スキーマを照合する。

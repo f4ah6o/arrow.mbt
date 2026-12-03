@@ -1,4 +1,26 @@
 ///|
+priv enum CompressionCodec {
+  Lz4Frame
+  Zstd
+}
+
+///|
+fn batch_compression(
+  batch : Table,
+) -> CompressionCodec? raise @arrow.ArrowError {
+  guard batch.sub(3) is Some(compression) else { return None }
+  // LZ4_FRAME and BUFFER both default to zero in the FlatBuffer schema.
+  if compression.number(1, 1, 0L) != 0L {
+    raise @arrow.Unsupported("IPC compressed body")
+  }
+  match compression.number(0, 1, 0L) {
+    0L => Some(Lz4Frame)
+    1L => Some(Zstd)
+    _ => raise @arrow.Unsupported("IPC compressed body")
+  }
+}
+
+///|
 fn batch_buffer(
   body : @arrow.BufferView,
   buffers : Vector,
@@ -26,7 +48,7 @@ fn compression_prefix(
 }
 
 ///|
-fn check_lz4_body(
+fn check_compressed_body(
   body : @arrow.BufferView,
   buffers : Vector,
   limit : Int32,
@@ -53,7 +75,8 @@ fn check_lz4_body(
 }
 
 ///|
-fn lz4_buffer(
+fn decompress_buffer(
+  codec : CompressionCodec,
   encoded : @arrow.BufferView,
 ) -> @arrow.BufferView raise @arrow.ArrowError {
   if encoded.length == 0 {
@@ -66,12 +89,25 @@ fn lz4_buffer(
     return input
   }
   let source = input.as_bytes_view()
+  // The caller finished check_compressed_body, so the length fits Int32.
+  let size = declared.to_int()
+  let output = match codec {
+    Lz4Frame => decode_lz4(source, size)
+    Zstd => decode_zstd(source, size)
+  }
+  @arrow.Buffer::new(Bytes::from_array(output[:])).view()
+}
+
+///|
+fn decode_lz4(
+  source : BytesView,
+  size : Int32,
+) -> FixedArray[Byte] raise @arrow.ArrowError {
   if source.length() < 4 || source[:4] != b"\x04\x22\x4d\x18"[:] {
     raise @arrow.Invalid("invalid IPC LZ4 frame magic")
   }
 
-  // The caller finished check_lz4_body, so this fits max_body_bytes and Int32.
-  let output = FixedArray::make(declared.to_int(), b'\x00')
+  let output = FixedArray::make(size, b'\x00')
   let decoder = @lz4.Decoder(until=EndOfMember)
   let status = decoder.step(source, output.mut_view(), end=true) catch {
     _ => raise @arrow.Invalid("invalid IPC LZ4 frame")
@@ -84,5 +120,5 @@ fn lz4_buffer(
   if decoder.last_consumed() != source.length() {
     raise @arrow.Invalid("trailing bytes after IPC LZ4 frame")
   }
-  @arrow.Buffer::new(Bytes::from_array(output[:])).view()
+  output
 }

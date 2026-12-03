@@ -1,6 +1,8 @@
 import {
   "f4ah6o/arrow",
+  "gaato/codec",
   "gaato/lz4",
+  "gaato/zstd",
   "moonbitlang/core/encoding/utf8",
 }
 
