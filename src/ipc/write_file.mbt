@@ -57,6 +57,7 @@ fn WireBytes::write_footer(
 ///|
 /// Encodes a non-compressed IPC V5 File with footer-indexed record batches.
 /// Supports the same basic column types and limits as `write_stream`.
+/// Each dictionary field must have the same values in the same order in all batches.
 /// File footer metadata is separate from schema and field metadata; all require
 /// explicit values, which may be empty.
 pub fn write_file(
@@ -67,7 +68,7 @@ pub fn write_file(
   let limits = ReadLimits::default()
   let output = new_ipc_output()
   output.append(b"ARROW1\x00\x00"[:])
-  let blocks = output.write_batches(schema, batches, limits)
+  let blocks = output.write_batches(schema, batches, limits, allow_replacement=false)
   output.write_eos()
   let footer = WireBytes::new(limits.max_metadata_bytes)
   footer.write_footer(schema, blocks, metadata, limits)

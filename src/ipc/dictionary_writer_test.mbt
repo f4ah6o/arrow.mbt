@@ -90,7 +90,57 @@ test "dictionary writer compares sliced values and rebases sliced index validity
 }
 
 ///|
-test "either dictionary field changing causes a typed and atomic rejection" {
+test "stream replaces the active dictionary independently for each field" {
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("cat", Dictionary(UInt8, Utf8, true)),
+    @arrow.Field::new("cat", Dictionary(UInt8, Utf8, true)),
+  ])
+  let a = dictionary_test_values([Some("日本語"), None, Some("")])
+  let b = dictionary_test_values([Some(""), Some("日本語"), None])
+  let b_slice = dictionary_test_values([
+    Some("outside"),
+    Some(""),
+    Some("日本語"),
+    None,
+  ]).slice(1L, 3L)
+  let first = dictionary_test_batch(schema, [a, a])
+  let batches : ReadOnlyArray[@arrow.RecordBatch] = [
+    first,
+    dictionary_test_batch(schema, [b, a]).slice(1L, 3L),
+    dictionary_test_batch(schema, [b_slice, b]).slice(2L, 0L),
+    dictionary_test_batch(schema, [a, b]),
+    first,
+  ]
+  let result = @ipc.read_stream(@ipc.write_stream(schema, batches))
+  assert_true(result.schema == schema)
+  assert_eq(result.batches.length(), batches.length())
+  for batch_index, batch in result.batches {
+    let expected = batches[batch_index]
+    assert_eq(batch.num_rows, expected.num_rows)
+    for field_index, column in batch.columns {
+      let source = expected.columns[field_index]
+      assert_eq(
+        column.buffers[0].as_bytes_view(),
+        source.buffers[0]
+        .slice(source.offset.to_int(), source.length.to_int())
+        .as_bytes_view(),
+      )
+      for index in 0L..<column.length {
+        assert_eq(column.is_physically_null(index), source.is_physically_null(index))
+        assert_eq(column.is_logically_null(index), source.is_logically_null(index))
+      }
+      let values = @arrow.StringArray::new(column.dictionary.unwrap())
+      let expected_values = @arrow.StringArray::new(source.dictionary.unwrap())
+      assert_eq(values.data.length, expected_values.data.length)
+      for index in 0L..<values.data.length {
+        assert_eq(values.get(index), expected_values.get(index))
+      }
+    }
+  }
+}
+
+///|
+test "file rejects changes to either dictionary field, including in zero-row batches" {
   let schema = @arrow.Schema::new([
     @arrow.Field::new("cat", Dictionary(UInt8, Utf8, false)),
     @arrow.Field::new("cat", Dictionary(UInt8, Utf8, false)),
@@ -111,25 +161,17 @@ test "either dictionary field changing causes a typed and atomic rejection" {
       [first, right.slice(0L, 0L)],
     ]
     for batches in scenarios {
-      for file in [false, true] {
-        let result = Ok(
-          if file {
-            @ipc.write_file(schema, batches)
-          } else {
-            @ipc.write_stream(schema, batches)
-          },
-        ) catch {
-          error => Err(error)
-        }
-        assert_true(
-          result
-          is Err(
-            Unsupported(
-              "IPC writer requires stable dictionaries across batches",
-            ),
-          ),
-        )
+      let result = Ok(@ipc.write_file(schema, batches)) catch {
+        error => Err(error)
       }
+      assert_true(
+        result
+        is Err(
+          Unsupported(
+            "IPC writer requires stable dictionaries across batches",
+          ),
+        ),
+      )
     }
   }
 }
