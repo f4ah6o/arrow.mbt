@@ -1,0 +1,1 @@
+SELECT label, details FROM (VALUES (1,'value',struct_pack(number := 9007199254740993::BIGINT, name := '日本語')),(2,'null_member',struct_pack(number := NULL::BIGINT, name := '')),(3,'null_struct',NULL::STRUCT(number BIGINT, name VARCHAR))) AS t(pos,label,details) ORDER BY pos;

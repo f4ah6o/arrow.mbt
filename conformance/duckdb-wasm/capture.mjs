@@ -8,20 +8,21 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-const list = args[0] === '--list';
-if (list) args.shift();
+const fixtures = new Map([['--list', 'list'], ['--struct', 'struct']]);
+const fixtureName = fixtures.get(args[0]);
+if (fixtureName) args.shift();
 const [dependencies, output, ...extra] = args;
-if (!dependencies || extra.length) {
-  throw new Error('usage: node capture.mjs [--list] <npm-project-directory> [new-output-file]');
+if (!dependencies || dependencies.startsWith('--') || extra.length) {
+  throw new Error('usage: node capture.mjs [--list|--struct] <npm-project-directory> [new-output-file]');
 }
 
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));
 const { producer } = provenance;
-const expected = list
-  ? JSON.parse(await readFile(new URL('./list-provenance.json', import.meta.url), 'utf8'))
+const expected = fixtureName
+  ? JSON.parse(await readFile(new URL(`./${fixtureName}-provenance.json`, import.meta.url), 'utf8'))
   : provenance;
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const sql = await readFile(new URL(list ? './list.sql' : './query.sql', import.meta.url));
+const sql = await readFile(new URL(`./${fixtureName ?? 'query'}.sql`, import.meta.url));
 assert.equal(hash(sql), expected.sql_sha256, 'SQL SHA-256');
 
 const dependenciesRequire = createRequire(join(resolve(dependencies), 'package.json'));
@@ -87,16 +88,32 @@ try {
     }
   }, sql.toString('utf8'));
   assert.equal(version, producer.duckdb_version);
+  const fixture = await readFile(new URL(`./${fixtureName ?? 'ordered-query'}.arrows`, import.meta.url));
+  assert.equal(fixture.length, expected.payload_bytes);
+  assert.equal(hash(fixture), expected.payload_sha256, 'repository fixture SHA-256');
   const [first, repeated] = captures.map((bytes) => Buffer.from(bytes));
-  assert.ok(first.equals(repeated), 'repeated DuckDB-Wasm query emitted different bytes');
-  assert.equal(first.length, expected.payload_bytes);
-  assert.equal(hash(first), expected.payload_sha256, 'captured IPC SHA-256');
-  assert.equal(first.subarray(0, 4).toString('hex'), 'ffffffff', 'IPC Stream marker');
-  assert.equal(first.subarray(-8).toString('hex'), 'ffffffff00000000', 'IPC Stream end marker');
-  const fixture = await readFile(new URL(list ? './list.arrows' : './ordered-query.arrows', import.meta.url));
-  assert.ok(first.equals(fixture), 'captured IPC differs from the repository fixture');
+  for (const payload of [first, repeated]) {
+    assert.equal(payload.length, expected.payload_bytes);
+    assert.equal(payload.subarray(0, 4).toString('hex'), 'ffffffff', 'IPC Stream marker');
+    assert.equal(payload.subarray(-8).toString('hex'), 'ffffffff00000000', 'IPC Stream end marker');
+    if (fixtureName === 'struct') {
+      // This pinned Stream has one three-row batch. The parent mask is at
+      // 656, the Int64 child mask at 664, and that child's values at 672.
+      // Only the child's own null rows may carry unspecified backing bytes.
+      assert.deepEqual(expected.zeroed_null_value_bytes, [680, 696]);
+      const [start, end] = expected.zeroed_null_value_bytes;
+      assert.equal(payload[656] & 7, 0b011, 'Struct parent validity');
+      assert.equal(payload[664] & 7, 0b001, 'Int64 child validity');
+      assert.ok(payload.subarray(0, start).equals(fixture.subarray(0, start)) &&
+        payload.subarray(end).equals(fixture.subarray(end)), 'unexpected Struct layout or data');
+      payload.fill(0, start, end);
+    }
+    assert.equal(hash(payload), expected.payload_sha256, 'captured fixture SHA-256');
+    assert.ok(payload.equals(fixture), 'captured IPC differs from the repository fixture');
+  }
   if (output) await writeFile(output, first, { flag: 'wx' });
-  console.log(`DuckDB-Wasm ${version}: reproduced ${first.length} raw IPC Stream bytes`);
+  const representation = fixtureName === 'struct' ? 'canonicalized' : 'raw';
+  console.log(`DuckDB-Wasm ${version}: reproduced ${first.length} ${representation} IPC Stream bytes`);
 } finally {
   try {
     await browser?.close();

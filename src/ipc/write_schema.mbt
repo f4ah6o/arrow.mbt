@@ -168,13 +168,17 @@ fn check_writer_schema(
       raise @arrow.LimitExceeded("IPC writer field or depth limit")
     }
     fields_left -= 1
-    if field.data_type is List(child) {
-      if fields_left == 0 || limits.max_depth < 2 {
+    if field.data_type is (List(_) | Struct(_)) {
+      let children = field.data_type.children()
+      if children.length() > fields_left ||
+        (!children.is_empty() && limits.max_depth < 2) {
         raise @arrow.LimitExceeded("IPC writer field or depth limit")
       }
-      fields_left -= 1
+      fields_left -= children.length()
       // The scalar tag check rejects all nested and dictionary children.
-      ignore(write_type_tag(child.data_type))
+      for child in children {
+        ignore(write_type_tag(child.data_type))
+      }
     }
   }
 }
@@ -193,7 +197,11 @@ fn WireBytes::write_field(
       raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
     other => (other, None)
   }
-  let tag = if kind is List(_) { 12L } else { write_type_tag(kind) }
+  let tag = match kind {
+    List(_) => 12L
+    Struct(_) => 13L
+    _ => write_type_tag(kind)
+  }
   let item = self.table([
     4,
     1,
@@ -204,7 +212,7 @@ fn WireBytes::write_field(
     } else {
       0
     },
-    if kind is List(_) {
+    if kind is (List(_) | Struct(_)) {
       4
     } else {
       0
@@ -230,10 +238,14 @@ fn WireBytes::write_field(
     self.link(encoding.slots[1], index_type.pos)
     self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
   }
-  if kind is List(child) {
-    let children = self.vector(1, 4, 4)
+  if kind is (List(_) | Struct(_)) {
+    let fields = kind.children()
+    let children = self.vector(fields.length(), 4, 4)
     self.link(item.slots[5], children)
-    self.link(children + 4, self.write_field(child, index, limits))
+    for child_index, child in fields {
+      let encoded = self.write_field(child, index, limits)
+      self.link(children + 4 + 4 * child_index, encoded)
+    }
   }
   if !field.metadata.is_empty() {
     let metadata = self.write_metadata(field.metadata, limits.max_fields)
