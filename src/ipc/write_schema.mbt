@@ -174,14 +174,24 @@ fn WireBytes::write_schema(
     self.link(table.slots[2], metadata)
   }
   for index, field in schema.fields {
-    let kind = field.data_type
+    let (kind, dictionary) = match field.data_type {
+      Dictionary(indices, Utf8, ordered) =>
+        (@arrow.Utf8, Some((indices, ordered)))
+      Dictionary(_, _, _) =>
+        raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
+      other => (other, None)
+    }
     let tag = write_type_tag(kind)
     let item = self.table([
       4,
       1,
       1,
       4,
-      0,
+      if dictionary is Some(_) {
+        4
+      } else {
+        0
+      },
       0,
       if field.metadata.is_empty() {
         0
@@ -196,6 +206,15 @@ fn WireBytes::write_schema(
     self.link(item.slots[0], name)
     let kind_table = self.write_type(kind)
     self.link(item.slots[3], kind_table.pos)
+    if dictionary is Some((indices, ordered)) {
+      let encoding = self.table([8, 4, 1])
+      self.link(item.slots[4], encoding.pos)
+      // The field position is also the ID in its DictionaryBatch.
+      self.put(encoding.slots[0], 8, index.to_int64())
+      let index_type = self.write_type(Integer(indices))
+      self.link(encoding.slots[1], index_type.pos)
+      self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
+    }
     if !field.metadata.is_empty() {
       let metadata = self.write_metadata(field.metadata, limits.max_fields)
       self.link(item.slots[6], metadata)

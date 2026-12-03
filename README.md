@@ -27,9 +27,12 @@ ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の
 
 `f4ah6o/arrow/ipc` の `write_stream(schema, batches)` と `write_file(schema, batches)` は、非圧縮の IPC V5 を各形式のバイト列として返す。
 Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間、固定幅バイナリ、Binary、Utf8 と各 large 型に対応する。
+トップレベルの Utf8 辞書列は、8・16・32・64 ビットの符号付き・符号なしインデックス、null、順序フラグを保持する。
+同じフィールドの辞書は、全バッチで値と並び順が一致している必要がある。
+辞書の置換・追加、ネストした辞書列、Utf8 以外の辞書値は `Unsupported` になる。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
-圧縮、辞書、その他の型は、この段階の Writer の対象外。 [File Writer の設計と次の段階](ARCHITECTURE.md#arrow-006-の-ipc-file-writer)
+Writer は非圧縮 IPC を出力する。 [File Writer の設計](ARCHITECTURE.md#arrow-006-の-ipc-file-writer)
 
 ## 互換性を再測定する
 
@@ -46,6 +49,7 @@ python scripts/conformance.py --check
 python scripts/ipc_reader_conformance.py --check
 python scripts/duckdb_wasm_reference.py
 python scripts/ipc_writer_reference.py
+python scripts/ipc_dictionary_writer_reference.py
 python scripts/ipc_writer_roundtrip.py
 ```
 
@@ -60,6 +64,9 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 4 ターゲットとも Reader 成功 10 件、Writer 書き戻し成功 6 件、旧データの値制約に対する規定どおりの拒否 4 件。
 結果はローカルでは `.conformance/ipc-writer-roundtrip/`、CI ではターゲット別の `writer-roundtrip-*` に記録する。
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
+
+辞書列の Writer は、PyArrow の `dictionary_encode` 入力と公式の符号なし索引付き File・Stream の双方で検証する。
+この検証は上の 10 入力とは別に行う。
 
 DuckDB-Wasm のブラウザ版がクエリから返した生の IPC Stream も、4 ターゲットと PyArrow で独立に読み取る。
 この 1 ケースは公式コーパスの件数に含めない。 [再採取と検証の手順](conformance/duckdb-wasm/README.md)

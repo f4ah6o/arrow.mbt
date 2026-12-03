@@ -1,7 +1,9 @@
 ///|
 fn roundtrip_response(input : Bytes, format : String) -> Json {
+  let input_file = format == "file" || format == "file-to-stream"
+  let output_file = format == "file" || format == "stream-to-file"
   let decoded = Ok(
-    if format == "file" {
+    if input_file {
       let reader = @ipc.FileReader::new(@arrow.Buffer::new(input).view())
       let batches = ReadOnlyArray::makei(reader.num_batches(), index => {
         reader.get_batch(index)
@@ -18,7 +20,7 @@ fn roundtrip_response(input : Bytes, format : String) -> Json {
     Err(error) => error_json(error, "decode")
     Ok((schema, batches, metadata)) =>
       try {
-        let bytes = if format == "file" {
+        let bytes = if output_file {
           @ipc.write_file(schema, batches, metadata~)
         } else {
           @ipc.write_stream(schema, batches)

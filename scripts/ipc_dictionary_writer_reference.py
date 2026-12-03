@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Check stable dictionary Writer output with independently produced PyArrow IPC."""
+
+import argparse
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+
+from arrow_reference import PYARROW_VERSION
+from conformance import (
+    MOONC_VERSION, ROOT, TARGETS, checked, fetch, health_check, invoke, load_cases, load_inputs,
+    written_payload,
+)
+from ipc_schema import SchemaBuffer, schema_tables, wire_schema
+from ipc_writer_reference import READERS, verify_framing
+from typed_array_reference import build_probe
+
+
+OFFICIAL_UNSIGNED = {
+    f"data/arrow-ipc-stream/integration/1.0.0-littleendian/generated_dictionary_unsigned.{extension}"
+    for extension in ("arrow_file", "stream")
+}
+
+INDEX_TYPES = (
+    pa.int32(), pa.int32(), pa.int8(), pa.uint8(), pa.int16(), pa.uint16(),
+    pa.uint32(), pa.int64(), pa.uint64(),
+)
+
+
+def stable_batches():
+    encoded = pa.array(["日本語", "", None, "終", "日本語", ""]).dictionary_encode()
+    columns = [pa.array([1, 2, 3, 4, 5, 6], type=pa.int32())]
+    fields = [pa.field("number", pa.int32(), nullable=False)]
+    for i, dtype in enumerate(INDEX_TYPES):
+        values = encoded.dictionary
+        indices = encoded.indices
+        if dtype == pa.uint8():
+            # Exercise a valid index with the high bit set.
+            values = pa.array([str(j) for j in range(256)])
+            indices = pa.array([255, 128, None, 127, 255, 0])
+        elif i == len(INDEX_TYPES) - 1:
+            # A valid index selecting a null value is distinct from a null index.
+            values = pa.array([None, "", "終"])
+            indices = pa.array([0, 2, None, 1, 2, 0])
+        column = pa.DictionaryArray.from_arrays(indices.cast(dtype), values, ordered=i % 3 != 2)
+        columns.append(column)
+        fields.append(pa.field("duplicate", column.type, metadata={b"cat": b""}))
+
+    schema = pa.schema(fields, metadata={b"fixture": "日本語".encode(), b"empty": b""})
+    batch = pa.record_batch(columns, schema=schema)
+    # The first two fields have the same name, type and dictionary contents.
+    return schema, [batch.slice(1, 0), batch.slice(1, 4), batch.slice(4, 0), batch.slice(4, 2)]
+
+
+def encode(schema, batches, file_format, **kwargs):
+    sink = pa.BufferOutputStream()
+    writer = {"file": pa.ipc.new_file, "stream": pa.ipc.new_stream}[file_format]
+    with writer(sink, schema, **kwargs) as output:
+        for batch in batches:
+            output.write_batch(batch)
+    return sink.getvalue().to_pybytes()
+
+
+def scalar(buf, table, slot, fmt):
+    offset = buf.slot(table, slot, struct.calcsize(fmt))
+    return 0 if offset is None else buf.unpack(fmt, offset)
+
+
+def verify_messages(payload, file_format, dictionary_ids, batch_count):
+    verify_framing(payload, file_format)
+    tables = schema_tables(payload, file_format)
+    for buf, schema in tables:
+        ids = [
+            scalar(buf, encoding, 0, "<q")
+            for field in buf.vector(schema, 1)
+            if (encoding := buf.ref(field, 4)) is not None
+        ]
+        if ids != dictionary_ids:
+            raise ValueError(f"unexpected dictionary field IDs: {ids}")
+
+    offset = 8 if file_format == "file" else 0
+    tags = [1] + [2] * (len(dictionary_ids) if batch_count else 0) + [3] * batch_count
+    blocks = {2: [], 3: []}
+    for expected_tag in tags:
+        marker, size = struct.unpack_from("<ii", payload, offset)
+        if marker != -1 or size <= 0 or size % 8:
+            raise ValueError("incorrect IPC frame prefix or alignment")
+        metadata_size = 8 + size
+        buf = SchemaBuffer(payload[offset + 8:offset + metadata_size])
+        message = buf.root()
+        tag = scalar(buf, message, 1, "<B")
+        body_size = scalar(buf, message, 3, "<q")
+        if tag != expected_tag or body_size < 0 or body_size % 8:
+            raise ValueError("incorrect IPC message order, body size or alignment")
+        if tag == 2:
+            header = buf.ref(message, 2)
+            if (scalar(buf, header, 0, "<q") != dictionary_ids[len(blocks[2])]
+                    or scalar(buf, header, 2, "<B")):
+                raise ValueError("incorrect dictionary message ID or delta flag")
+        if tag in blocks:
+            blocks[tag].append((offset, metadata_size, body_size))
+        offset += metadata_size + body_size
+
+    footer_size = struct.unpack_from("<i", payload, len(payload) - 10)[0] if file_format == "file" else 0
+    eos_end = len(payload) - (footer_size + 10 if file_format == "file" else 0)
+    if offset + 8 != eos_end:
+        raise ValueError("unexpected frames or incorrect frame lengths")
+    if file_format == "file":
+        footer, _ = tables[0]
+        for tag, expected in blocks.items():  # Footer slots 2 and 3.
+            vector = footer.ref(footer.root(), tag)
+            count = footer.unpack("<I", vector) if vector is not None else 0
+            actual = [struct.unpack_from("<qi4xq", footer.data, vector + 4 + i * 24)
+                      for i in range(count)]
+            if actual != expected:
+                raise ValueError(f"incorrect File footer block offsets or lengths for tag {tag}")
+
+
+def verify_readback(payload, file_format, schema, batches):
+    with READERS[file_format](payload) as reader:
+        if not schema.equals(reader.schema, check_metadata=True):
+            raise ValueError(f"changed dictionary IPC schema: {reader.schema}")
+        if file_format == "file":
+            if reader.num_record_batches != len(batches):
+                raise ValueError("changed File batch count")
+            actual = [reader.get_batch(i) for i in reversed(range(reader.num_record_batches))]
+            batches = list(reversed(batches))
+        else:
+            actual = list(reader)
+        for batch, expected in zip(actual, batches, strict=True):
+            batch.validate(full=True)
+            if batch.num_rows != expected.num_rows:
+                raise ValueError("changed batch row count")
+            for column, source in zip(batch.columns, expected.columns, strict=True):
+                if isinstance(source, pa.DictionaryArray):
+                    if not (column.type == source.type
+                            and column.indices.equals(source.indices)
+                            and column.dictionary.equals(source.dictionary)):
+                        raise ValueError("changed physical indices or dictionary values")
+                elif not column.equals(source):
+                    raise ValueError("changed non-dictionary column")
+
+
+def verify_shared_input_id(command):
+    column = pa.array(["日本語", None, ""]).dictionary_encode()
+    batch = pa.record_batch([column, column], names=["cat", "cat"])
+    source = encode(batch.schema, [batch], "stream")
+    # Alias the second field to the first ID and remove its redundant
+    # dictionary message to exercise the Reader's shared-ID behavior.
+    (buf, schema), = schema_tables(source, "stream")
+    first, second = [buf.ref(field, 4) for field in buf.vector(schema, 1)]
+    first_id = scalar(buf, first, 0, "<q")
+    second_slot = buf.slot(second, 0, 8)
+    stream = pa.BufferReader(source)
+    for _ in range(2):
+        pa.ipc.read_message(stream)
+    start = stream.tell()
+    if pa.ipc.read_message(stream).type != "dictionary":
+        raise ValueError("expected the redundant dictionary message")
+    payload = bytearray(source[:start] + source[stream.tell():])
+    struct.pack_into("<q", payload, 8 + second_slot, first_id)
+    payload = bytes(payload)
+    verify_readback(payload, "stream", batch.schema, [batch])
+    for output_format in READERS:
+        route = "stream" if output_format == "stream" else "stream-to-file"
+        output = written_payload(invoke(command, "roundtrip", route, payload))
+        verify_messages(output, output_format, [0, 1], 1)
+        verify_readback(output, output_format, batch.schema, [batch])
+
+
+def verify_rejections(command):
+    def batch(left, right):
+        columns = [pa.DictionaryArray.from_arrays([0, None, 1], pa.array(values))
+                   for values in (left, right)]
+        return pa.record_batch(columns, names=["cat", "cat"])
+
+    first = batch(["a", ""], ["a", ""])
+    for changed, delta, stage, reason in (
+        (batch(["a", ""], ["", "a"]), False, "roundtrip", "IPC writer requires stable dictionaries across batches"),
+        (batch(["a", "b"], ["a", ""]), False, "roundtrip", "IPC writer requires stable dictionaries across batches"),
+        (batch(["a", ""], ["a", "", "c"]), False, "roundtrip", "IPC writer requires stable dictionaries across batches"),
+        (batch(["a", ""], ["a", "", "c"]), True, "decode", "IPC dictionary delta"),
+    ):
+        payload = encode(first.schema, [first, changed], "stream",
+                         options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=delta))
+        result = invoke(command, "roundtrip", "stream", payload)
+        if result != {"kind": "unsupported", "stage": stage, "reason": reason}:
+            raise ValueError(f"unexpected dictionary change result: {result}")
+
+    arrays = [pa.array([1, 2]).dictionary_encode(),
+              pa.ListArray.from_arrays([0, 2], pa.array(["a", "a"]).dictionary_encode())]
+    for file_format in READERS:
+        for array, reason in zip(arrays, ("IPC writer requires Utf8 dictionary values", "IPC writer type"), strict=True):
+            batch = pa.record_batch([array], names=["cat"])
+            payload = encode(batch.schema, [batch], file_format)
+            result = invoke(command, "roundtrip", file_format, payload)
+            if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
+                raise ValueError(f"unexpected unsupported dictionary type result: {result}")
+
+
+def verify_official_unsigned(command, inputs):
+    for case, payload in inputs:
+        file_format = case["format"]
+        with READERS[file_format](payload) as reader:
+            schema = reader.schema
+            if file_format == "file":
+                batches = [reader.get_batch(i) for i in range(reader.num_record_batches)]
+            else:
+                batches = list(reader)
+        expected_types = [pa.uint8(), pa.uint16(), pa.uint32()]
+        if ([field.type.index_type for field in schema] != expected_types
+                or [batch.num_rows for batch in batches] != [7, 10]):
+            raise ValueError("unexpected unsigned dictionary fixture shape")
+        output = written_payload(invoke(command, "roundtrip", file_format, payload))
+        verify_messages(output, file_format, [0, 1, 2], 2)
+        verify_readback(output, file_format, schema, batches)
+        if wire_schema(output, file_format) != wire_schema(payload, file_format):
+            raise ValueError("changed unsigned dictionary wire schema metadata")
+
+
+def verify(target, official_inputs):
+    schema, batches = stable_batches()
+    empty_type = pa.dictionary(pa.uint16(), pa.string(), ordered=True)
+    empty = pa.DictionaryArray.from_arrays(pa.array([], type=pa.uint16()), pa.array([], type=pa.string()), ordered=True)
+    empty_schema = pa.schema([("empty", empty_type)])
+    cases = [
+        (schema, batches, list(range(1, len(schema)))),
+        (schema, [], list(range(1, len(schema)))),
+        (empty_schema, [pa.record_batch([empty], schema=empty_schema)], [0]),
+    ]
+    with TemporaryDirectory(prefix="arrow-dictionary-writer-") as temp:
+        command = build_probe(Path(temp), target, name="ipc")
+        health_check(command)
+        for input_format in READERS:
+            for schema, batches, ids in cases:
+                payload = encode(schema, batches, input_format)
+                for output_format in READERS:
+                    route = input_format if input_format == output_format else f"{input_format}-to-{output_format}"
+                    result = invoke(command, "roundtrip", route, payload)
+                    output = written_payload(result)
+                    verify_messages(output, output_format, ids, len(batches))
+                    verify_readback(output, output_format, schema, batches)
+                    if wire_schema(output, output_format) != wire_schema(payload, input_format):
+                        raise ValueError("changed wire schema metadata")
+        verify_shared_input_id(command)
+        verify_rejections(command)
+        verify_official_unsigned(command, official_inputs)
+        health_check(command)
+    print(f"{target}: PyArrow validated dictionary File and Stream (including two pinned unsigned cases)")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=TARGETS)
+    parser.add_argument("--cache", type=Path, default=ROOT / ".conformance")
+    args = parser.parse_args()
+    if pa.__version__ != PYARROW_VERSION:
+        raise ValueError(f"expected PyArrow {PYARROW_VERSION}, got {pa.__version__}")
+    if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
+        raise ValueError(f"expected MoonBit compiler {MOONC_VERSION}")
+    args.cache.mkdir(parents=True, exist_ok=True)
+    corpus = fetch(args.cache.resolve(), "arrow-testing")
+    official_inputs = [(case, payload) for case, payload in load_inputs(corpus, load_cases())
+                       if case["id"] in OFFICIAL_UNSIGNED]
+    if {case["id"] for case, _ in official_inputs} != OFFICIAL_UNSIGNED:
+        raise ValueError("missing pinned unsigned dictionary fixture")
+    for target in (args.target,) if args.target else TARGETS:
+        verify(target, official_inputs)

@@ -1,25 +1,52 @@
 ///|
-fn WireBytes::write_footer(
+fn WireBytes::write_block_vector(
   self : WireBytes,
-  schema : @arrow.Schema,
   blocks : Array[WrittenBlock],
-  metadata : ReadOnlyArray[@arrow.KeyValue],
-  limits : ReadLimits,
-) -> Unit raise @arrow.ArrowError {
-  ignore(self.reserve(4))
-  let footer = self.table([2, 4, 0, 4, if metadata.is_empty() { 0 } else { 4 }])
-  self.link(0, footer.pos)
-  self.put(footer.slots[0], 2, 4L) // V5
-  let schema_pos = self.write_schema(schema, limits)
-  self.link(footer.slots[1], schema_pos)
+) -> Int32 raise @arrow.ArrowError {
   let vector = self.vector(blocks.length(), 24, 8)
-  self.link(footer.slots[3], vector)
   for index, block in blocks {
     let pos = vector + 4 + index * 24
     self.put(pos, 8, block.offset)
     self.put(pos + 8, 4, block.metadata_size)
     self.put(pos + 16, 8, block.body_size)
   }
+  vector
+}
+
+///|
+fn WireBytes::write_footer(
+  self : WireBytes,
+  schema : @arrow.Schema,
+  blocks : WrittenBlocks,
+  metadata : ReadOnlyArray[@arrow.KeyValue],
+  limits : ReadLimits,
+) -> Unit raise @arrow.ArrowError {
+  ignore(self.reserve(4))
+  let footer = self.table([
+    2,
+    4,
+    if blocks.dictionaries.is_empty() {
+      0
+    } else {
+      4
+    },
+    4,
+    if metadata.is_empty() {
+      0
+    } else {
+      4
+    },
+  ])
+  self.link(0, footer.pos)
+  self.put(footer.slots[0], 2, 4L) // V5
+  let schema_pos = self.write_schema(schema, limits)
+  self.link(footer.slots[1], schema_pos)
+  if !blocks.dictionaries.is_empty() {
+    let dictionaries = self.write_block_vector(blocks.dictionaries)
+    self.link(footer.slots[2], dictionaries)
+  }
+  let records = self.write_block_vector(blocks.records)
+  self.link(footer.slots[3], records)
   if !metadata.is_empty() {
     let metadata_pos = self.write_metadata(metadata, limits.max_fields)
     self.link(footer.slots[4], metadata_pos)
