@@ -65,14 +65,15 @@ fn WriteBatchBudget::column(
 ///|
 fn preflight_list_struct_batch(
   columns : ReadOnlyArray[@arrow.ArrayData],
-  limits : ReadLimits,
+  metadata_limit : Int32,
+  body_limit : Int32,
   available : Int32,
 ) -> Unit raise @arrow.ArrowError {
   // The uncompressed record message, including two aligned vector headers,
   // occupies 96 bytes before counting the 16-byte nodes and buffers.
   let metadata_overhead = 96L
-  let metadata_limit = limits.max_metadata_bytes.to_int64()
-  let body_limit = limits.max_body_bytes.min(available).to_int64()
+  let metadata_limit = metadata_limit.to_int64()
+  let body_limit = body_limit.to_int64()
   let budget = {
     body_left: body_limit,
     metadata_left: metadata_limit - metadata_overhead,

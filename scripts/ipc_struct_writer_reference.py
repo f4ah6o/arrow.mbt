@@ -125,6 +125,10 @@ def verify_output(payload, file_format, schema, batches, expected_wire_schema):
     verify_framing(payload, file_format)
     if wire_schema(payload, file_format) != expected_wire_schema:
         raise ValueError(f"{file_format}: ordered field names or raw metadata changed")
+    if file_format == "file":
+        with pa.ipc.open_stream(payload[8:]) as header:
+            if not header.schema.equals(schema, check_metadata=True):
+                raise ValueError(f"file: header types or nullability changed: {header.schema}")
     opener = pa.ipc.open_file if file_format == "file" else pa.ipc.open_stream
     with opener(payload) as reader:
         if not reader.schema.equals(schema, check_metadata=True):

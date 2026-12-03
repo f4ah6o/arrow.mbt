@@ -9,19 +9,24 @@ fn writer_list_struct_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
   let flag = @arrow.Field::new("flag", Boolean)
   let absent = @arrow.Field::new("absent", Null)
   let details : @arrow.DataType = Struct([code, text, flag, absent])
-  let kind : @arrow.DataType = List(@arrow.Field::new("要素", details, metadata=[
-    { key: b"member", value: Some(b"\xfe"), },
-  ]))
+  let kind : @arrow.DataType = List(
+    @arrow.Field::new("要素", details, metadata=[
+      { key: b"member", value: Some(b"\xfe"), },
+    ]),
+  )
   let empty_struct : @arrow.DataType = Struct([])
   let empty_kind : @arrow.DataType = List(
     @arrow.Field::new("empty element", empty_struct, nullable=false),
   )
-  let schema = @arrow.Schema::new([
-    @arrow.Field::new("items", kind, metadata=[
-      { key: b"parent", value: Some(b"list"), },
-    ]),
-    @arrow.Field::new("empties", empty_kind),
-  ], metadata=[{ key: b"schema", value: Some(b""), }])
+  let schema = @arrow.Schema::new(
+    [
+      @arrow.Field::new("items", kind, metadata=[
+        { key: b"parent", value: Some(b"list"), },
+      ]),
+      @arrow.Field::new("empties", empty_kind),
+    ],
+    metadata=[{ key: b"schema", value: Some(b""), }],
+  )
   let codes = @arrow.ArrayData::new(
     code.data_type,
     10L,
@@ -59,13 +64,19 @@ fn writer_list_struct_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
   ).view()
   let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x3b").view(), 6L)
   let batch = @arrow.RecordBatch::new(schema, [
-    @arrow.ArrayData::new(kind, 6L, validity~, buffers=[offsets], children=[records]),
-    @arrow.ArrayData::new(empty_kind, 6L, validity~, buffers=[offsets], children=[empty_records]),
+    @arrow.ArrayData::new(kind, 6L, validity~, buffers=[offsets], children=[
+      records,
+    ]),
+    @arrow.ArrayData::new(empty_kind, 6L, validity~, buffers=[offsets], children=[
+      empty_records,
+    ]),
   ])
   let empty_offsets = @arrow.Buffer::new(b"").view()
   let no_offsets = @arrow.RecordBatch::new(schema, [
     @arrow.ArrayData::new(kind, 0L, buffers=[empty_offsets], children=[records]),
-    @arrow.ArrayData::new(empty_kind, 0L, buffers=[empty_offsets], children=[empty_records]),
+    @arrow.ArrayData::new(empty_kind, 0L, buffers=[empty_offsets], children=[
+      empty_records,
+    ]),
   ])
   let batches : ReadOnlyArray[@arrow.RecordBatch] = [
     batch.slice(1L, 4L),

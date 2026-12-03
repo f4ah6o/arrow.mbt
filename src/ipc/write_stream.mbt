@@ -267,16 +267,22 @@ fn WireBytes::write_batch_frame(
   body_limit~ : Int32 = output.limit,
 ) -> WrittenBlock raise @arrow.ArrowError {
   let available = output.limit - output.bytes.length()
-  if columns
+  let available_body = body_limit.min(available)
+  let body_limit = if columns
     .iter()
     .any(column => column.data_type is List({ data_type: Struct(_), .. })) {
-    preflight_list_struct_batch(columns, limits, available)
+    let limit = available_body.min(limits.max_body_bytes)
+    preflight_list_struct_batch(
+      columns,
+      limits.max_metadata_bytes,
+      limit,
+      available,
+    )
+    limit
+  } else {
+    available_body
   }
-  let data = {
-    body: WireBytes::new(body_limit.min(available)),
-    nodes: [],
-    buffers: [],
-  }
+  let data = { body: WireBytes::new(body_limit), nodes: [], buffers: [], }
   for column in columns {
     data.column(column)
   }

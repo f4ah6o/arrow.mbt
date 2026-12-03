@@ -123,6 +123,7 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
     ListView(leaf),
     LargeListView(leaf),
     FixedSizeList(leaf, 2),
+    Union(Dense, [0], [leaf]),
     Map(
       @arrow.Field::new(
         "entries",

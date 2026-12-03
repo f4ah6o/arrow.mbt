@@ -84,7 +84,7 @@ test "List of Struct charges selected Struct and leaf values and schema nodes" {
 ///|
 test "List of Struct rejects body, metadata and combined frame bounds before emission" {
   let batch = list_struct_limit_batch(3, 2)
-  // Four FieldNodes and three buffer descriptors. The two List data
+  // Four FieldNodes and three buffer descriptors. The two List
   // buffers occupy eight bytes each with padding. The Struct omits its
   // validity payload and the Null leaves only emit their nodes.
   let limits = {
@@ -110,6 +110,14 @@ test "List of Struct rejects body, metadata and combined frame bounds before emi
     )
     assert_eq(output.bytes.length(), 0)
   }
+  let output = WireBytes::new(232)
+  assert_true(
+    (Ok(output.write_batch_frame(batch.columns, 1L, limits, body_limit=15)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer batch body or buffer limit")),
+  )
+  assert_eq(output.bytes.length(), 0)
   let output = WireBytes::new(231)
   assert_true(
     (Ok(output.write_batch_frame(batch.columns, 1L, limits)) catch {
