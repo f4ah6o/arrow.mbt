@@ -197,6 +197,7 @@ fn main {
   let start = if args[1] == "health" ||
     args[1] == "read" ||
     args[1] == "write" ||
+    args[1] == "roundtrip" ||
     args[1] == "regression" {
     1
   } else {
@@ -217,7 +218,13 @@ fn main {
         bytes.push(byte)
       }
     }
-    run(Bytes::from_array(bytes[:]), args[start + 1], mode)
+    let input = Bytes::from_array(bytes[:])
+    let format = args[start + 1]
+    if mode == "roundtrip" {
+      roundtrip_response(input, format)
+    } else {
+      run(input, format, mode)
+    }
   }
   println(result.stringify())
 }

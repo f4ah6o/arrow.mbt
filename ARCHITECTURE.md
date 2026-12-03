@@ -222,4 +222,16 @@ Float16/32/64、Decimal32/64/128/256、Date、Time、Timestamp、Duration、Inte
 書き出す前に各バッチの完全検証を行い、Timestamp では空のタイムゾーンを未設定として扱う。
 4 ターゲットの独立 PyArrow 検証は、スライスの値と型、Float のビット列、旧 Interval の C Data 上の値も確認する。
 
-次は公式コーパスの File / Stream 書き戻しを計測し、View、ネスト型、辞書、圧縮の未対応範囲を分けて扱う。
+## ARROW-008 の公式 IPC 書き戻し
+
+固定された Apache Arrow コーパスの `1.0.0-littleendian` から、primitive、バッチなし、ゼロ行バッチ、datetime、decimal の File / Stream 各 5 件を選ぶ。
+製品 Reader が全 10 入力のスキーマと値を PyArrow と照合した後、製品 Writer に元と同じ形式で書き戻す。
+File では Reader から取得したフッターメタデータも Writer に渡す。
+成功出力は PyArrow で完全検証し、順序付きメタデータ、NULL、値、Float のビット列、バッチ境界を元の入力と比較する。
+バッチなし `[]` と 0 行のバッチが 3 個ある `[0, 0, 0]` を区別する。元の IPC と同一バイト列になることは要求しない。
+
+4 ターゲットとも primitive 系の 6 件は成功した。旧 datetime の 2 件は Date64 が日単位でないため、旧 decimal の 2 件は値が宣言精度を超えるため、Writer がそれぞれ規定どおり `Invalid` を返す。
+これらは Reader の互換読み込み成功とは別に `EXPECTED_INVALID` として数える。期待する Writer のエラー種別・段階・理由を固定し、デコード失敗、他の拒否、予期しない成功はいずれも CI を失敗にする。
+旧データへの Reader 側の例外を Writer 検証に適用しない。
+既存の独立 Writer フィクスチャは残しており、この検証はコーパス全体の Writer 対応を示すものではない。
+View、ネスト型、辞書、圧縮の未対応範囲は、利用経路に必要なものから分けて扱う。

@@ -50,6 +50,15 @@ jobs:
         run: python scripts/conformance.py --target "${{ matrix.target }}" --output results
       - name: Validate independently constructed product IPC Writer output
         run: python scripts/ipc_writer_reference.py --target "${{ matrix.target }}"
+      - name: Gate pinned product IPC Writer round-trips
+        id: writer-roundtrip
+        run: python scripts/ipc_writer_roundtrip.py --target "${{ matrix.target }}" --output product-writer-roundtrip
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: ${{ !cancelled() && steps.writer-roundtrip.outcome != 'skipped' }}
+        with:
+          name: writer-roundtrip-${{ matrix.target }}
+          path: product-writer-roundtrip/${{ matrix.target }}.json
+          if-no-files-found: error
       - name: Measure the product IPC Reader
         run: python scripts/ipc_reader_conformance.py --target "${{ matrix.target }}" --output product-ipc-results
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
