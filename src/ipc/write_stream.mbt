@@ -167,7 +167,7 @@ fn WriteBatch::column(
     }
     Binary | Utf8 => self.variable(column, 4)
     LargeBinary | LargeUtf8 => self.variable(column, 8)
-    List(_) => {
+    List(_) | Map(_, _) => {
       // Offsets are child-logical positions, even for slots hidden by a null parent.
       let (first, length) = list_child_range(column)
       ignore(self.offsets(column, 4, first))
@@ -270,14 +270,11 @@ fn WireBytes::write_batch_frame(
   let available_body = body_limit.min(available)
   let body_limit = if columns
     .iter()
-    .any(column => column.data_type is List({ data_type: Struct(_), .. })) {
+    .any(column => {
+      column.data_type is (List({ data_type: Struct(_), .. }) | Map(_, _))
+    }) {
     let limit = available_body.min(limits.max_body_bytes)
-    preflight_list_struct_batch(
-      columns,
-      limits.max_metadata_bytes,
-      limit,
-      available,
-    )
+    preflight_nested_batch(columns, limits.max_metadata_bytes, limit, available)
     limit
   } else {
     available_body
@@ -445,6 +442,12 @@ fn WireBytes::write_batches(
             values_left, length, descendants,
           )
         }
+        Map(_, _) => {
+          let (first, length) = list_child_range(column)
+          // Check the selected range before using its length in the budget.
+          let entries = column.children[0].slice(first, length)
+          values_left = writer_remaining_values(values_left, entries.length, 3L)
+        }
         Struct(_) =>
           values_left = writer_remaining_values(
             values_left,
@@ -521,6 +524,8 @@ fn new_ipc_output() -> WireBytes {
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
 /// excluding BinaryView and Utf8View, and top-level List, Struct and List of Struct
 /// with these scalar leaves.
+/// Top-level Map columns use Utf8 keys and these same scalar value types.
+/// Their entries and keys must be physically non-null.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
 /// dependent record batch.

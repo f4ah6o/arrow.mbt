@@ -64,17 +64,19 @@ def expected_layout(batch):
                 if valid:
                     validity[index // 8] |= 1 << (index % 8)
         buffers.append(bytes(validity))
-        if at.is_list(kind):
+        if at.is_list(kind) or at.is_map(kind):
             offsets = column.offsets.to_pylist()
             buffers.append(struct.pack(f"<{length + 1}i", *(i - offsets[0] for i in offsets)))
             column_layout(column.values.slice(offsets[0], offsets[-1] - offsets[0]))
         elif at.is_struct(kind):
             for index in range(kind.num_fields):
                 column_layout(column.field(index))
-        elif at.is_string(kind):
+        elif at.is_string(kind) or at.is_binary(kind) or at.is_large_string(kind) or at.is_large_binary(kind):
             _, offsets, values = column.buffers()
-            indices = struct.unpack_from(f"<{length + 1}i", offsets, 4 * column.offset)
-            buffers.append(struct.pack(f"<{length + 1}i", *(i - indices[0] for i in indices)))
+            width, token = (8, "q") if at.is_large_string(kind) or at.is_large_binary(kind) else (4, "i")
+            form = f"<{length + 1}{token}"
+            indices = struct.unpack_from(form, offsets, width * column.offset)
+            buffers.append(struct.pack(form, *(i - indices[0] for i in indices)))
             buffers.append(bytes(values[indices[0]:indices[-1]]))
         elif at.is_boolean(kind):
             values = bytearray((length + 7) // 8)
