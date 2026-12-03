@@ -95,7 +95,7 @@ fn WriteBatch::variable(
 ///|
 fn write_fixed_width(kind : @arrow.DataType) -> Int32 raise @arrow.ArrowError {
   match kind {
-    Integer(kind) => write_integer_layout(kind).0
+    Integer(kind) | Dictionary(kind, Utf8, _) => write_integer_layout(kind).0
     FloatingPoint(Half) => 2
     FloatingPoint(Single) | Date32 | Time32(_) | Interval(YearMonth) => 4
     FloatingPoint(Double)
@@ -203,13 +203,87 @@ priv struct WrittenBlock {
 }
 
 ///|
+priv struct WrittenBlocks {
+  dictionaries : Array[WrittenBlock]
+  records : Array[WrittenBlock]
+}
+
+///|
+fn WireBytes::write_batch_frame(
+  output : WireBytes,
+  columns : ReadOnlyArray[@arrow.ArrayData],
+  rows : Int64,
+  limits : ReadLimits,
+  dictionary_id? : Int64,
+) -> WrittenBlock raise @arrow.ArrowError {
+  let data = {
+    body: WireBytes::new(output.limit - output.bytes.length()),
+    nodes: [],
+    buffers: [],
+  }
+  for column in columns {
+    data.column(column)
+  }
+  let metadata = WireBytes::new(limits.max_metadata_bytes)
+  let body_size = data.body.bytes.length().to_int64()
+  let tag = if dictionary_id is Some(_) { 2L } else { 3L }
+  let message = metadata.write_message(tag, body_size)
+  if dictionary_id is Some(id) {
+    let dictionary = metadata.table([8, 4]) // isDelta defaults to false.
+    metadata.link(message.slots[2], dictionary.pos)
+    metadata.put(dictionary.slots[0], 8, id)
+    let encoded = metadata.write_record_batch(data, rows)
+    metadata.link(dictionary.slots[1], encoded)
+  } else {
+    let encoded = metadata.write_record_batch(data, rows)
+    metadata.link(message.slots[2], encoded)
+  }
+  let offset = output.bytes.length().to_int64()
+  output.write_frame(metadata)
+  let metadata_size = output.bytes.length().to_int64() - offset
+  output.append_wire(data.body)
+  { offset, metadata_size, body_size, }
+}
+
+///|
+fn same_dictionary(
+  left : @arrow.ArrayData,
+  right : @arrow.ArrayData,
+) -> Bool raise @arrow.ArrowError {
+  if left.length != right.length {
+    return false
+  }
+  // Compare UTF-8 bytes in logical order, ignoring backing offsets and
+  // bytes hidden by nulls. None is distinct from a valid empty string.
+  let left = @arrow.BinaryArray::new(left)
+  let right = @arrow.BinaryArray::new(right)
+  for index in 0L..<left.data.length {
+    let lhs = left.get(index).map(view => view.as_bytes_view())
+    let rhs = right.get(index).map(view => view.as_bytes_view())
+    if lhs != rhs {
+      return false
+    }
+  }
+  true
+}
+
+///|
 fn WireBytes::write_batches(
   output : WireBytes,
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
   limits : ReadLimits,
-) -> Array[WrittenBlock] raise @arrow.ArrowError {
-  if batches.length() >= limits.max_messages {
+) -> WrittenBlocks raise @arrow.ArrowError {
+  let dictionary_fields = []
+  if !batches.is_empty() {
+    for index, field in schema.fields {
+      if field.data_type is Dictionary(_, Utf8, _) {
+        dictionary_fields.push(index)
+      }
+    }
+  }
+  if 1L + batches.length().to_int64() + dictionary_fields.length().to_int64() >
+    limits.max_messages.to_int64() {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
   let schema_message = WireBytes::new(limits.max_metadata_bytes)
@@ -217,8 +291,9 @@ fn WireBytes::write_batches(
   let encoded_schema = schema_message.write_schema(schema, limits)
   schema_message.link(message.slots[2], encoded_schema)
   output.write_frame(schema_message)
-  let blocks = []
-  for batch in batches {
+  let dictionaries = []
+  let records = []
+  for batch_index, batch in batches {
     if batch.schema != schema {
       raise @arrow.Invalid("IPC writer batch schema differs from its container")
     }
@@ -228,26 +303,33 @@ fn WireBytes::write_batches(
       raise @arrow.LimitExceeded("IPC writer batch row or value limit")
     }
     batch.validate_full()
-    let data = {
-      body: WireBytes::new(output.limit - output.bytes.length()),
-      nodes: [],
-      buffers: [],
+    for index in dictionary_fields {
+      let values = batch.columns[index].dictionary.unwrap()
+      if batch_index == 0 {
+        if values.length > limits.max_rows ||
+          values.length > limits.max_values_per_batch {
+          raise @arrow.LimitExceeded("IPC writer dictionary row or value limit")
+        }
+        dictionaries.push(
+          output.write_batch_frame(
+            [values],
+            values.length,
+            limits,
+            dictionary_id=index.to_int64(),
+          ),
+        )
+      } else if !same_dictionary(
+          batches[0].columns[index].dictionary.unwrap(),
+          values,
+        ) {
+        raise @arrow.Unsupported(
+          "IPC writer requires stable dictionaries across batches",
+        )
+      }
     }
-    for column in batch.columns {
-      data.column(column)
-    }
-    let metadata = WireBytes::new(limits.max_metadata_bytes)
-    let body_size = data.body.bytes.length().to_int64()
-    let message = metadata.write_message(3L, body_size)
-    let encoded = metadata.write_record_batch(data, rows)
-    metadata.link(message.slots[2], encoded)
-    let offset = output.bytes.length().to_int64()
-    output.write_frame(metadata)
-    let metadata_size = output.bytes.length().to_int64() - offset
-    output.append_wire(data.body)
-    blocks.push({ offset, metadata_size, body_size, })
+    records.push(output.write_batch_frame(batch.columns, rows, limits))
   }
-  blocks
+  { dictionaries, records, }
 }
 
 ///|
@@ -265,6 +347,9 @@ fn new_ipc_output() -> WireBytes {
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
 /// excluding BinaryView and Utf8View.
+/// Top-level Utf8 dictionary columns retain their index type and ordering.
+/// Every batch must supply the same dictionary values in the same order for
+/// each field.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
