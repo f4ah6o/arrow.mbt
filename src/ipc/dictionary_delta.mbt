@@ -1,17 +1,20 @@
 ///|
-fn StreamReader::append_dictionary(
-  self : StreamReader,
+fn append_dictionary(
   frame : Frame,
-) -> Unit raise @arrow.ArrowError {
+  layout : IpcSchema,
+  dictionaries : Map[Int64, @arrow.ArrayData],
+  limits : ReadLimits,
+  copy_bytes_left : Int64,
+  copy_limit_error : String,
+) -> Int64 raise @arrow.ArrowError {
   let id = frame.header.number(0, 8, 0L)
-  guard self.layout.dictionaries.get(id) is Some(field) else {
+  guard layout.dictionaries.get(id) is Some(field) else {
     raise @arrow.Invalid("unknown IPC dictionary id")
   }
-  if field.field.data_type != Utf8 ||
-    self.layout.nested_dictionary_ids.contains(id) {
+  if field.field.data_type != Utf8 || layout.nested_dictionary_ids.contains(id) {
     raise @arrow.Unsupported("IPC dictionary delta")
   }
-  guard self.dictionaries.get(id) is Some(base) else {
+  guard dictionaries.get(id) is Some(base) else {
     raise @arrow.Invalid("missing IPC dictionary base for delta")
   }
   let batch = frame.header.required_table(1)
@@ -19,28 +22,23 @@ fn StreamReader::append_dictionary(
   if rows < 0L {
     raise @arrow.Invalid("negative IPC batch row count")
   }
-  if rows > self.limits.max_rows - base.length ||
-    rows > self.limits.max_values_per_batch - base.length {
+  if rows > limits.max_rows - base.length ||
+    rows > limits.max_values_per_batch - base.length {
     raise @arrow.LimitExceeded("IPC dictionary delta row or value limit")
   }
-  let delta = dictionary_values(
-    frame,
-    batch,
-    field,
-    self.dictionaries,
-    self.limits,
-  )
+  let delta = dictionary_values(frame, batch, field, dictionaries, limits)
   if rows == 0L {
-    return
+    return copy_bytes_left
   }
   let (merged, copied) = merge_dictionary(
     base,
     delta,
-    self.limits.max_body_bytes.to_int64(),
-    self.dictionary_copy_bytes_left,
+    limits.max_body_bytes.to_int64(),
+    copy_bytes_left,
+    copy_limit_error,
   )
-  self.dictionaries.set(id, merged)
-  self.dictionary_copy_bytes_left -= copied
+  dictionaries.set(id, merged)
+  copy_bytes_left - copied
 }
 
 ///|
@@ -49,6 +47,7 @@ fn merge_dictionary(
   delta : @arrow.ArrayData,
   byte_limit : Int64,
   copy_bytes_left : Int64,
+  copy_limit_error : String,
 ) -> (@arrow.ArrayData, Int64) raise @arrow.ArrowError {
   let length = base.length + delta.length
   // Validated Utf8 inputs have Int32-sized offset buffers. Their combined
@@ -66,7 +65,7 @@ fn merge_dictionary(
   }
   let copied = dictionary_copy_cost(normalized_size)
   if copied > copy_bytes_left {
-    raise @arrow.LimitExceeded("IPC stream dictionary delta copy limit")
+    raise @arrow.LimitExceeded(copy_limit_error)
   }
   let offsets = @buffer.Buffer(capacity=offset_size.to_int())
   let data = @buffer.Buffer(capacity=contents.data_size.to_int())

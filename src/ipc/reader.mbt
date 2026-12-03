@@ -58,7 +58,14 @@ pub fn StreamReader::next(
     let batch = match frame.kind {
       2L => {
         if frame.header.flag(2) {
-          self.append_dictionary(frame)
+          self.dictionary_copy_bytes_left = append_dictionary(
+            frame,
+            self.layout,
+            self.dictionaries,
+            self.limits,
+            self.dictionary_copy_bytes_left,
+            "IPC stream dictionary delta copy limit",
+          )
         } else {
           dictionary_batch(
             frame,
@@ -132,6 +139,7 @@ fn file_blocks(
 
 ///|
 /// File reader with a footer index. Uncompressed buffers can borrow input bytes.
+/// All batches use the final dictionaries assembled in footer vector order.
 pub struct FileReader {
   schema : @arrow.Schema
   metadata : ReadOnlyArray[@arrow.KeyValue]
@@ -180,12 +188,12 @@ pub fn FileReader::new(
     limits.max_messages.to_int64() {
     raise @arrow.LimitExceeded("IPC File message limit")
   }
+  let dictionary_frames : Array[Frame?] = Array::make(blocks.length(), None)
   for block in batch_blocks {
     blocks.push(block)
   }
   blocks.sort_by((a, b) => a.offset.compare(b.offset))
   let indexed : Array[Frame?] = Array::make(batch_blocks.length(), None)
-  let dictionaries = Map([])
   let mut expected = first.next
   for block in blocks {
     if block.offset != expected {
@@ -203,7 +211,7 @@ pub fn FileReader::new(
       raise @arrow.Invalid("IPC File block disagrees with its frame")
     }
     if block.kind == 2L {
-      dictionary_batch(frame, layout, dictionaries, limits, false)
+      dictionary_frames[block.index] = Some(frame)
     } else {
       indexed[block.index] = Some(frame)
     }
@@ -211,6 +219,20 @@ pub fn FileReader::new(
   }
   if frame_at(body, expected, limits) is Some(_) {
     raise @arrow.Invalid("unindexed IPC File message")
+  }
+  // The footer vector determines dictionary update order independently of
+  // physical frame placement. Apply every update before decoding any batch.
+  let dictionaries = Map([])
+  let mut dictionary_copy_bytes_left = limits.max_body_bytes.to_int64()
+  for indexed_frame in dictionary_frames {
+    let frame = indexed_frame.unwrap()
+    if frame.header.flag(2) {
+      dictionary_copy_bytes_left = append_dictionary(
+        frame, layout, dictionaries, limits, dictionary_copy_bytes_left, "IPC File dictionary delta copy limit",
+      )
+    } else {
+      dictionary_batch(frame, layout, dictionaries, limits, false)
+    }
   }
   let batches = ReadOnlyArray::makei(indexed.length(), index => {
     indexed[index].unwrap()
