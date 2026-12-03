@@ -26,7 +26,7 @@ fn roundtrip_response(input : Bytes, format : String) -> Json {
     Err(error) => error_json(error, "decode")
     Ok((schema, batches, metadata)) =>
       try {
-        let bytes = if format == "file-lz4" {
+        let bytes = if format == "file-lz4" || format == "stream-to-file-lz4" {
           @ipc.write_file_lz4(schema, batches, metadata~)
         } else if output_file {
           @ipc.write_file(schema, batches, metadata~)

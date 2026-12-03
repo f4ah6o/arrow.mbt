@@ -1,4 +1,19 @@
 ///|
+fn test_lz4_batch(
+  columns : ReadOnlyArray[@arrow.ArrayData],
+  wire_limit : Int32,
+  raw_limit : Int32,
+  workspace : Int32,
+) -> WriteBatch raise @arrow.ArrowError {
+  let budget = preflight_lz4_batch(
+    columns,
+    raw_limit,
+    ReadLimits::default().max_metadata_bytes,
+  )
+  write_lz4_batch(columns, budget, wire_limit, workspace)
+}
+
+///|
 test "LZ4 writer checks exact aggregate raw, encoded and workspace limits" {
   // Each column has a zero-length validity buffer.
   let repeated = @arrow.ArrayData::new(Integer(UInt8), 1024L, buffers=[
@@ -9,29 +24,29 @@ test "LZ4 writer checks exact aggregate raw, encoded and workspace limits" {
   ])
   let columns : ReadOnlyArray[@arrow.ArrayData] = [repeated, tiny]
   let raw_size = 1027
-  let full = write_lz4_batch(columns, 4096, raw_size, 1024 * 1024)
+  let full = test_lz4_batch(columns, 4096, raw_size, 1024 * 1024)
   let encoded_size = full.body.bytes.length()
   let scratch = encoded_size - 8
   let workspace = 2 * 1032 +
     encoded_size +
     scratch +
     @lz4.encoder_memory_bound().to_int()
-  let exact = write_lz4_batch(columns, encoded_size, raw_size, workspace)
+  let exact = test_lz4_batch(columns, encoded_size, raw_size, workspace)
   assert_eq(exact.body.bytes, full.body.bytes)
   assert_true(
-    (Ok(write_lz4_batch(columns, encoded_size, raw_size - 1, workspace)) catch {
+    (Ok(test_lz4_batch(columns, encoded_size, raw_size - 1, workspace)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer LZ4 raw body limit")),
   )
   assert_true(
-    (Ok(write_lz4_batch(columns, encoded_size - 1, raw_size, workspace)) catch {
+    (Ok(test_lz4_batch(columns, encoded_size - 1, raw_size, workspace)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer byte limit")),
   )
   assert_true(
-    (Ok(write_lz4_batch(columns, encoded_size, raw_size, workspace - 1)) catch {
+    (Ok(test_lz4_batch(columns, encoded_size, raw_size, workspace - 1)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer LZ4 compression workspace limit")),
@@ -70,13 +85,13 @@ test "LZ4 writer stores a full raw buffer when the bounded frame does not fit" {
     @arrow.Buffer::new(input).view(),
   ])
   let workspace = 1024 * 1024
-  let exact = write_lz4_batch([column], 40, 32, workspace)
+  let exact = test_lz4_batch([column], 40, 32, workspace)
   let body = @arrow.Buffer::new(Bytes::from_array(exact.body.bytes[:])).view()
   assert_eq(exact.buffers[1], (0L, 40L))
   assert_eq(signed(body, 0, 8), -1L)
   assert_eq(body.slice(8, 32).as_bytes_view(), input[:])
   assert_true(
-    (Ok(write_lz4_batch([column], 39, 32, workspace)) catch {
+    (Ok(test_lz4_batch([column], 39, 32, workspace)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer byte limit")),
@@ -201,19 +216,213 @@ test "LZ4 logical preflight counts zero-size descriptors before allocating" {
     @arrow.ArrayData::new(Boolean, 0L, buffers=[empty]),
   ]
   // Five descriptors, three nodes, plus the aligned string offset.
-  let logical = 8L + IPC_RECORD_METADATA_BASE + 16L * 8L + 8L
-  let exact : Lz4FileBudget = { remaining: logical, }
-  let batch = write_lz4_batch(columns, 32, 8, 64, logical_budget=exact)
-  assert_eq(exact.remaining, 0L)
+  let raw_metadata = IPC_RECORD_METADATA_BASE + 16L * 8L
+  let budget = preflight_lz4_batch(columns, 8, (raw_metadata + 8L).to_int())
+  assert_eq(budget.raw_metadata(), raw_metadata)
+  assert_eq(budget.padded_raw, 8L)
+  let batch = write_lz4_batch(columns, budget, 32, 64)
   assert_eq(batch.nodes.length(), 3)
   assert_eq(batch.buffers.length(), 5)
-  let tighter : Lz4FileBudget = { remaining: logical - 1L, }
-  // Zero workspace makes the order observable: logical budget fails first.
-  let result = Ok(write_lz4_batch(columns, 32, 8, 0, logical_budget=tighter)) catch {
-    error => Err(error)
+  assert_true(
+    (Ok(preflight_lz4_batch(columns, 8, (raw_metadata + 7L).to_int())) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 record metadata limit")),
+  )
+}
+
+///|
+fn sliced_lz4_list_struct() -> @arrow.RecordBatch raise @arrow.ArrowError {
+  let kind : @arrow.DataType = Integer(UInt8)
+  let element : @arrow.DataType = Struct([
+    @arrow.Field::new("data", kind),
+    @arrow.Field::new("missing", Null),
+  ])
+  let list : @arrow.DataType = List(@arrow.Field::new("item", element))
+  let data = @arrow.ArrayData::new(kind, 4101L, buffers=[
+    @arrow.Buffer::new(Bytes::makei(4101, _ => b'Z')).view(),
+  ]).slice(1L, 4100L)
+  let records = @arrow.ArrayData::new(element, 4100L, children=[
+    data,
+    @arrow.ArrayData::new(Null, 4100L),
+  ]).slice(1L, 4099L)
+  let offsets = @arrow.Buffer::new(
+    b"\x00\x00\x00\x00\x01\x00\x00\x00\x02\x10\x00\x00\x03\x10\x00\x00",
+  ).view()
+  let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x05").view(), 3L)
+  let column = @arrow.ArrayData::new(list, 3L, validity~, buffers=[offsets], children=[
+    records,
+  ]).slice(1L, 1L)
+  @arrow.RecordBatch::new(
+    @arrow.Schema::new([@arrow.Field::new("items", list)]),
+    [column],
+  )
+}
+
+///|
+test "LZ4 List Struct preflight counts selected physical children under a null List" {
+  let batch = sliced_lz4_list_struct()
+  // List bitmap and offsets, then the aligned 4097-byte value buffer.
+  let raw = 1 + 8 + 4097
+  let padded = 8 + 8 + 4104
+  // List, Struct, UInt8 and Null nodes. The Struct and UInt8 validity
+  // descriptors are present even though both have length zero.
+  let metadata = 104 + 16 * (4 + 5)
+  let budget = preflight_lz4_batch(batch.columns, raw, metadata)
+  assert_eq(budget.padded_raw, padded.to_int64())
+  assert_eq(budget.wire_metadata(), metadata.to_int64())
+  assert_true(
+    (Ok(preflight_lz4_batch(batch.columns, raw - 1, metadata)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 raw body limit")),
+  )
+  assert_true(
+    (Ok(preflight_lz4_batch(batch.columns, raw, metadata - 1)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 record metadata limit")),
+  )
+  let wire = 4096
+  let workspace = 2 * padded +
+    wire +
+    wire -
+    8 +
+    @lz4.encoder_memory_bound().to_int()
+  assert_true(
+    (Ok(write_lz4_batch(batch.columns, budget, wire, workspace - 1)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 compression workspace limit")),
+  )
+  let body = write_lz4_batch(batch.columns, budget, wire, workspace)
+  assert_eq(body.nodes, [(1L, 1L), (4097L, 0L), (4097L, 0L), (4097L, 4097L)])
+  assert_eq(body.buffers.length(), 5)
+  let encoded_size = body.body.bytes.length()
+  assert_true(
+    (Ok(write_lz4_batch(batch.columns, budget, encoded_size - 1, workspace)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer byte limit")),
+  )
+}
+
+///|
+test "LZ4 List Struct checks aggregate ordinary File size across all records" {
+  let batch = sliced_lz4_list_struct()
+  let schema = batch.schema
+  let limits = ReadLimits::default()
+  let metadata : ReadOnlyArray[@arrow.KeyValue] = [
+    { key: b"footer", value: Some(b""), },
+  ]
+  let zero = batch.slice(1L, 0L)
+  let few : ReadOnlyArray[@arrow.RecordBatch] = [batch, zero, batch]
+  let small_limit = write_file(schema, few, metadata~).length() - 1
+  // At this size, staging even the first batch would fail the workspace
+  // check. The aggregate ordinary File check runs before any record staging.
+  assert_true(small_limit.to_int64() < @lz4.encoder_memory_bound())
+  assert_true(
+    (Ok(
+      write_file_with_limits(
+        schema,
+        few,
+        metadata,
+        limits,
+        lz4=true,
+        output_limit=small_limit,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 logical File byte limit")),
+  )
+  let count = 16 + @lz4.encoder_memory_bound().to_int() / 4096
+  let batches = ReadOnlyArray::makei(count, i => {
+    if i == 1 {
+      zero
+    } else {
+      batch
+    }
+  })
+  let exact = write_file(schema, batches, metadata~).length()
+  let compressed = write_file_lz4(schema, batches, metadata~)
+  assert_true(compressed.length() < exact - 1)
+  assert_eq(
+    write_file_with_limits(
+      schema,
+      batches,
+      metadata,
+      limits,
+      lz4=true,
+      output_limit=exact,
+    ),
+    compressed,
+  )
+  assert_true(
+    (Ok(
+      write_file_with_limits(
+        schema,
+        batches,
+        metadata,
+        limits,
+        lz4=true,
+        output_limit=exact - 1,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 logical File byte limit")),
+  )
+  for
+    restricted in [
+      { ..limits, max_rows: 0L, },
+      { ..limits, max_values_per_batch: 12291L, },
+    ] {
+    assert_true(
+      (Ok(write_file_with_limits(schema, [batch], [], restricted, lz4=true)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded("IPC writer batch row or value limit")),
+    )
+  }
+  for restricted in [{ ..limits, max_fields: 3, }, { ..limits, max_depth: 2, }] {
+    assert_true(
+      (Ok(write_file_with_limits(schema, [], [], restricted, lz4=true)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded("IPC writer field or depth limit")),
+    )
   }
   assert_true(
-    result is Err(LimitExceeded("IPC writer LZ4 logical File byte limit")),
+    (Ok(
+      write_file_with_limits(
+        schema,
+        few,
+        [],
+        { ..limits, max_messages: 3, },
+        lz4=true,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer message limit")),
   )
-  assert_eq(tighter.remaining, logical - 1L)
+}
+
+///|
+test "ARROW-022 raw compression body limit excludes raw padding" {
+  let kind : @arrow.DataType = Integer(UInt8)
+  let schema = @arrow.Schema::new([@arrow.Field::new("x", kind)])
+  let column = @arrow.ArrayData::new(kind, 4097L, buffers=[
+    @arrow.Buffer::new(Bytes::makei(4097, _ => b'Z')).view(),
+  ])
+  let batch = @arrow.RecordBatch::new(schema, [column])
+  let limits = { ..ReadLimits::default(), max_body_bytes: 4097, }
+  let encoded = write_file_with_limits(schema, [batch], [], limits, lz4=true)
+  assert_eq(read_file(encoded, limits~).batches[0].num_rows, 4097L)
+  let tighter = { ..limits, max_body_bytes: 4096, }
+  let r = Ok(write_file_with_limits(schema, [batch], [], tighter, lz4=true)) catch {
+    e => Err(e)
+  }
+  assert_true(r is Err(LimitExceeded("IPC writer LZ4 raw body limit")))
 }

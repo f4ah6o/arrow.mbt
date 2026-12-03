@@ -54,6 +54,8 @@ jobs:
         run: python scripts/ipc_writer_reference.py --target "${{ matrix.target }}"
       - name: Validate LZ4 IPC File and Feather V2 interoperability
         run: python scripts/ipc_lz4_file_reference.py --target "${{ matrix.target }}"
+      - name: Validate LZ4 List of Struct in IPC File and Feather V2
+        run: python scripts/ipc_lz4_list_struct_reference.py --target "${{ matrix.target }}"
       - name: Validate dictionary IPC File and Stream round-trips with PyArrow
         run: python scripts/ipc_dictionary_writer_reference.py --target "${{ matrix.target }}"
       - name: Validate scalar List IPC File and Stream round-trips

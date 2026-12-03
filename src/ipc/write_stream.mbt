@@ -274,11 +274,12 @@ fn WireBytes::write_batch_frame(
   dictionary_id? : Int64,
   is_delta~ : Bool = false,
   body_limit~ : Int32 = output.limit,
-  logical_budget? : Lz4FileBudget,
+  lz4_budget? : Lz4BatchBudget,
 ) -> WrittenBlock raise @arrow.ArrowError {
   let available = output.limit - output.bytes.length()
   let available_body = body_limit.min(available)
-  let body_limit = if columns
+  let body_limit = if lz4_budget is None &&
+    columns
     .iter()
     .any(column => {
       match column.data_type {
@@ -294,14 +295,8 @@ fn WireBytes::write_batch_frame(
   } else {
     available_body
   }
-  let data = if logical_budget is Some(budget) {
-    write_lz4_batch(
-      columns,
-      available_body.min(limits.max_body_bytes),
-      limits.max_body_bytes,
-      available,
-      logical_budget=budget,
-    )
+  let data = if lz4_budget is Some(budget) {
+    write_lz4_batch(columns, budget, available_body, available)
   } else {
     let data = { body: WireBytes::new(body_limit), nodes: [], buffers: [], }
     for column in columns {
@@ -329,7 +324,7 @@ fn WireBytes::write_batch_frame(
     let encoded = metadata.write_record_batch(
       data,
       rows,
-      lz4=logical_budget is Some(_),
+      lz4=lz4_budget is Some(_),
     )
     metadata.link(message.slots[2], encoded)
   }
@@ -405,6 +400,77 @@ fn writer_remaining_values(
 }
 
 ///|
+fn check_writer_batch(
+  batch : @arrow.RecordBatch,
+  schema : @arrow.Schema,
+  limits : ReadLimits,
+) -> Unit raise @arrow.ArrowError {
+  if batch.schema != schema {
+    raise @arrow.Invalid("IPC writer batch schema differs from its container")
+  }
+  let rows = batch.num_rows
+  if rows > limits.max_rows {
+    raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+  }
+  let mut values_left = limits.max_values_per_batch
+  for column in batch.columns {
+    if rows > values_left {
+      raise @arrow.LimitExceeded("IPC writer batch row or value limit")
+    }
+    values_left -= rows
+    match column.data_type {
+      List(_) => {
+        let (_, length) = list_child_range(column)
+        let element = column.children[0]
+        let descendants = if element.data_type is Struct(_) {
+          1L + element.children.length().to_int64()
+        } else {
+          1L
+        }
+        values_left = writer_remaining_values(values_left, length, descendants)
+      }
+      Map(_, _) => {
+        let (first, length) = list_child_range(column)
+        // Check the selected range before using its length in the budget.
+        let entries = column.children[0].slice(first, length)
+        values_left = writer_remaining_values(values_left, entries.length, 3L)
+      }
+      Struct(_) => {
+        values_left = writer_remaining_values(
+          values_left,
+          rows,
+          column.children.length().to_int64(),
+        )
+        for child in column.children {
+          if child.data_type is List(_) {
+            // Apply the Struct view before reading the child's offsets.
+            let list = child.slice(column.offset, rows)
+            let (first, length) = list_child_range(list)
+            let leaf = list.children[0].slice(first, length)
+            values_left = writer_remaining_values(values_left, leaf.length, 1L)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  batch.validate_full()
+}
+
+///|
+fn WireBytes::write_schema_frame(
+  output : WireBytes,
+  schema : @arrow.Schema,
+  limits : ReadLimits,
+) -> Unit raise @arrow.ArrowError {
+  let schema_message = WireBytes::new(limits.max_metadata_bytes)
+  let message = schema_message.write_message(1L, 0L)
+  let encoded_schema = schema_message.write_schema(schema, limits)
+  schema_message.link(message.slots[2], encoded_schema)
+  output.write_frame(schema_message)
+}
+
+///|
 fn WireBytes::write_batches(
   output : WireBytes,
   schema : @arrow.Schema,
@@ -412,14 +478,7 @@ fn WireBytes::write_batches(
   limits : ReadLimits,
   allow_replacement~ : Bool,
   emit_deltas~ : Bool = false,
-  logical_budget? : Lz4FileBudget,
 ) -> WrittenBlocks raise @arrow.ArrowError {
-  if logical_budget is Some(_) {
-    for field in schema.fields {
-      // The scalar tag lookup rejects dictionaries, nested types and views.
-      ignore(write_type_tag(field.data_type))
-    }
-  }
   check_writer_schema(schema, limits)
   let dictionary_fields = []
   if !batches.is_empty() {
@@ -434,15 +493,7 @@ fn WireBytes::write_batches(
   if schema_and_records + dictionary_fields.length().to_int64() > message_limit {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
-  let schema_message = WireBytes::new(limits.max_metadata_bytes)
-  let message = schema_message.write_message(1L, 0L)
-  let encoded_schema = schema_message.write_schema(schema, limits)
-  schema_message.link(message.slots[2], encoded_schema)
-  output.write_frame(schema_message)
-  if logical_budget is Some(budget) {
-    // The File header and schema frame are identical in both representations.
-    budget.charge(output.bytes.length().to_int64())
-  }
+  output.write_schema_frame(schema, limits)
   let dictionaries = []
   let records = []
   let active : Map[Int32, @arrow.ArrayData] = Map(
@@ -457,62 +508,8 @@ fn WireBytes::write_batches(
   let byte_limit = limits.max_body_bytes.to_int64()
   let mut copy_bytes_left = byte_limit
   for batch in batches {
-    if batch.schema != schema {
-      raise @arrow.Invalid("IPC writer batch schema differs from its container")
-    }
+    check_writer_batch(batch, schema, limits)
     let rows = batch.num_rows
-    if rows > limits.max_rows {
-      raise @arrow.LimitExceeded("IPC writer batch row or value limit")
-    }
-    let mut values_left = limits.max_values_per_batch
-    for column in batch.columns {
-      if rows > values_left {
-        raise @arrow.LimitExceeded("IPC writer batch row or value limit")
-      }
-      values_left -= rows
-      match column.data_type {
-        List(_) => {
-          let (_, length) = list_child_range(column)
-          let element = column.children[0]
-          let descendants = if element.data_type is Struct(_) {
-            1L + element.children.length().to_int64()
-          } else {
-            1L
-          }
-          values_left = writer_remaining_values(
-            values_left, length, descendants,
-          )
-        }
-        Map(_, _) => {
-          let (first, length) = list_child_range(column)
-          // Check the selected range before using its length in the budget.
-          let entries = column.children[0].slice(first, length)
-          values_left = writer_remaining_values(values_left, entries.length, 3L)
-        }
-        Struct(_) => {
-          values_left = writer_remaining_values(
-            values_left,
-            rows,
-            column.children.length().to_int64(),
-          )
-          for child in column.children {
-            if child.data_type is List(_) {
-              // Apply the Struct view before reading the child's offsets.
-              let list = child.slice(column.offset, rows)
-              let (first, length) = list_child_range(list)
-              let leaf = list.children[0].slice(first, length)
-              values_left = writer_remaining_values(
-                values_left,
-                leaf.length,
-                1L,
-              )
-            }
-          }
-        }
-        _ => ()
-      }
-    }
-    batch.validate_full()
     for index in dictionary_fields {
       let values = batch.columns[index].dictionary.unwrap()
       let previous = active.get(index)
@@ -557,13 +554,7 @@ fn WireBytes::write_batches(
       active[index] = values
     }
     records.push(
-      output.write_batch_frame(
-        batch.columns,
-        rows,
-        limits,
-        body_limit~,
-        logical_budget?,
-      ),
+      output.write_batch_frame(batch.columns, rows, limits, body_limit~),
     )
   }
   { dictionaries, records, }

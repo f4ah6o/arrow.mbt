@@ -1,7 +1,26 @@
 ///|
-test "LZ4 file writer rejects nested, dictionary and view schemas without batches" {
+test "LZ4 file writer rejects unsupported nested, dictionary and view schemas without batches" {
   let leaf = @arrow.Field::new("item", Utf8)
+  let record = @arrow.Field::new("record", Struct([leaf]))
+  let nested = @arrow.Field::new("nested", List(record))
   let kinds : Array[@arrow.DataType] = [
+    LargeList(record),
+    ListView(record),
+    LargeListView(record),
+    FixedSizeList(record, 1),
+    List(nested),
+    Struct([nested]),
+    List(@arrow.Field::new("record", Struct([record]))),
+    List(@arrow.Field::new("record", Struct([nested]))),
+    List(
+      @arrow.Field::new(
+        "record",
+        Struct([@arrow.Field::new("dictionary", Dictionary(Int8, Utf8, false))]),
+      ),
+    ),
+    List(
+      @arrow.Field::new("record", Struct([@arrow.Field::new("view", Utf8View)])),
+    ),
     List(leaf),
     Struct([leaf]),
     Map(
