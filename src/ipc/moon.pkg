@@ -3,6 +3,7 @@ import {
   "gaato/codec",
   "gaato/lz4",
   "gaato/zstd",
+  "moonbitlang/core/buffer",
   "moonbitlang/core/encoding/utf8",
 }
 

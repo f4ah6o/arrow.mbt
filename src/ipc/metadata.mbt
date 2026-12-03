@@ -2,7 +2,7 @@
 /// Limits for one reader. Sizes are in bytes, counts are per message or schema.
 pub(all) struct ReadLimits {
   max_metadata_bytes : Int32
-  // Caps both the wire body and the sum of decoded buffer lengths in a message.
+  // Caps each wire body, decoded body and the stream's dictionary merge copies.
   max_body_bytes : Int32
   max_messages : Int32
   max_fields : Int32
@@ -74,12 +74,14 @@ priv struct IpcSchema {
   schema : @arrow.Schema
   fields : ReadOnlyArray[IpcField]
   dictionaries : Map[Int64, IpcField]
+  nested_dictionary_ids : Set[Int64]
 }
 
 ///|
 priv struct SchemaDecoder {
   limits : ReadLimits
   dictionaries : Map[Int64, IpcField]
+  nested_dictionary_ids : Set[Int64]
   mut fields_left : Int32
 }
 
@@ -273,6 +275,9 @@ fn SchemaDecoder::field(
         Some(spec) => integer_kind(spec)
       }
       let id = encoding.number(0, 8, 0L)
+      if depth != 0 {
+        self.nested_dictionary_ids.insert(id)
+      }
       if self.dictionaries.get(id) is Some(existing) {
         if existing.field.data_type != kind {
           raise @arrow.Invalid("inconsistent dictionary value types")
@@ -313,6 +318,7 @@ fn schema_from_table(
   let decoder = {
     limits,
     dictionaries: Map([]),
+    nested_dictionary_ids: Set([]),
     fields_left: limits.max_fields,
   }
   let fields = table.vector(1, 4, limits.max_fields)
@@ -323,5 +329,10 @@ fn schema_from_table(
     fields.map(field => field.field),
     metadata=metadata(table, 2, limits.max_fields),
   )
-  { schema, fields, dictionaries: decoder.dictionaries, }
+  {
+    schema,
+    fields,
+    dictionaries: decoder.dictionaries,
+    nested_dictionary_ids: decoder.nested_dictionary_ids,
+  }
 }

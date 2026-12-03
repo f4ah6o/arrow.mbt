@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check dictionary Writer output with independently produced PyArrow IPC."""
+"""Check dictionary IPC Reader and Writer behavior against PyArrow."""
 
 import argparse
 from pathlib import Path
@@ -86,15 +86,17 @@ def verify_messages(payload, file_format, dictionary_ids, batch_count, *, dictio
     if dictionaries_before_batches is None:
         dictionaries_before_batches = [[] for _ in range(batch_count)]
         if batch_count:
-            dictionaries_before_batches[0] = dictionary_ids
+            dictionaries_before_batches[0] = [(dictionary_id, None) for dictionary_id in dictionary_ids]
     if len(dictionaries_before_batches) != batch_count:
         raise ValueError("expected dictionary IDs for every batch")
-    messages = [(1, None)]
-    for ids in dictionaries_before_batches:
-        messages.extend((2, dictionary_id) for dictionary_id in ids)
-        messages.append((3, None))
+    # For dictionary frames, None denotes a full definition. An integer
+    # denotes a delta and the exact number of appended values on the wire.
+    messages = [(1, None, None)]
+    for dictionaries in dictionaries_before_batches:
+        messages.extend((2, dictionary_id, delta_rows) for dictionary_id, delta_rows in dictionaries)
+        messages.append((3, None, None))
     blocks = {2: [], 3: []}
-    for expected_tag, expected_id in messages:
+    for expected_tag, expected_id, delta_rows in messages:
         marker, size = struct.unpack_from("<ii", payload, offset)
         if marker != -1 or size <= 0 or size % 8:
             raise ValueError("incorrect IPC frame prefix or alignment")
@@ -107,8 +109,11 @@ def verify_messages(payload, file_format, dictionary_ids, batch_count, *, dictio
             raise ValueError("incorrect IPC message order, body size or alignment")
         if tag == 2:
             header = buf.ref(message, 2)
-            if scalar(buf, header, 0, "<q") != expected_id or scalar(buf, header, 2, "<B"):
+            if (scalar(buf, header, 0, "<q") != expected_id
+                    or scalar(buf, header, 2, "<B") != int(delta_rows is not None)):
                 raise ValueError("incorrect dictionary message ID or delta flag")
+            if delta_rows is not None and scalar(buf, buf.ref(header, 1), 0, "<q") != delta_rows:
+                raise ValueError("incorrect dictionary delta row count")
         if tag in blocks:
             blocks[tag].append((offset, metadata_size, body_size))
         offset += metadata_size + body_size
@@ -207,7 +212,10 @@ def verify_replacements(command):
     payload = encode(schema, batches, "stream")
     output = written_payload(invoke(command, "roundtrip", "stream", payload))
     verify_messages(output, "stream", [0, 2], len(batches),
-                    dictionaries_before_batches=[[0, 2], [0], [2], [0, 2], [2]])
+                    dictionaries_before_batches=[
+                        [(0, None), (2, None)], [(0, None)], [(2, None)],
+                        [(0, None), (2, None)], [(2, None)],
+                    ])
     verify_readback(output, "stream", schema, batches)
 
     for changed in (batches[1], batch(a, extended, [0, None, 1]), batch(a, empty, [])):
@@ -217,11 +225,42 @@ def verify_replacements(command):
                       "reason": "IPC writer requires stable dictionaries across batches"}:
             raise ValueError(f"unexpected File dictionary change result: {result}")
 
-    payload = encode(schema, [batches[0], batch(a, extended, [0, None, 1], right_indices=[0, None, 3])], "stream",
-                     options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True))
-    result = invoke(command, "roundtrip", "stream", payload)
+
+def verify_deltas(command):
+    base = [f"category-{i:04d}" for i in range(2048)]
+    extensions = [[], ["日本語", None, "", "unused"], ["日本語", "🧪"]]
+    selections = [[2047, 0, None, 2], [2048, 2049, 2050, None], [2052, 2053, 0, 2050]]
+    other = pa.DictionaryArray.from_arrays(pa.array([1, 0, None, 1], type=pa.int8()),
+                                           pa.array(["", "留"]))
+    schema = pa.schema([
+        pa.field("cat", pa.dictionary(pa.int16(), pa.string(), ordered=True), metadata={b"key": b""}),
+        pa.field("cat", other.type),
+    ], metadata={b"fixture": "差分".encode()})
+    batches = []
+    for append, indices in zip(extensions, selections, strict=True):
+        base.extend(append)
+        column = pa.DictionaryArray.from_arrays(
+            pa.array(indices, type=pa.int16()), pa.array(base), ordered=True,
+        )
+        batches.append(pa.record_batch([column, other], schema=schema))
+    options = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True)
+    frames = [[(0, None), (1, None)], [(0, 4)], [(0, 2)]]
+    payload = encode(schema, batches, "stream", options=options)
+    verify_messages(payload, "stream", [0, 1], 3, dictionaries_before_batches=frames)
+    verify_readback(payload, "stream", schema, batches)
+    output = written_payload(invoke(command, "roundtrip", "stream", payload))
+    verify_messages(output, "stream", [0, 1], 3, dictionaries_before_batches=[
+        [(0, None), (1, None)], [(0, None)], [(0, None)],
+    ])
+    verify_readback(output, "stream", schema, batches)
+    if wire_schema(output, "stream") != wire_schema(payload, "stream"):
+        raise ValueError("changed dictionary delta wire schema metadata")
+
+    payload = encode(schema, batches, "file", options=options)
+    verify_messages(payload, "file", [0, 1], 3, dictionaries_before_batches=frames)
+    result = invoke(command, "roundtrip", "file", payload)
     if result != {"kind": "unsupported", "stage": "decode", "reason": "IPC dictionary delta"}:
-        raise ValueError(f"unexpected dictionary delta result: {result}")
+        raise ValueError(f"unexpected File dictionary delta result: {result}")
 
 
 def verify_rejections(command):
@@ -234,6 +273,23 @@ def verify_rejections(command):
             result = invoke(command, "roundtrip", file_format, payload)
             if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
                 raise ValueError(f"unexpected unsupported dictionary type result: {result}")
+
+    # PyArrow also emits deltas for dictionaries outside the Reader's new scope.
+    for nested in (False, True):
+        batches = []
+        for length in (2048, 2049):
+            values = pa.array([str(i) for i in range(length)] if nested else range(length))
+            column = pa.DictionaryArray.from_arrays(pa.array([length - 1], type=pa.int16()), values)
+            if nested:
+                column = pa.ListArray.from_arrays([0, 1], column)
+            batches.append(pa.record_batch([column], names=["cat"]))
+        payload = encode(batches[0].schema, batches, "stream",
+                         options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True))
+        verify_messages(payload, "stream", [] if nested else [0], 2,
+                        dictionaries_before_batches=[[(0, None)], [(0, 1)]])
+        result = invoke(command, "roundtrip", "stream", payload)
+        if result != {"kind": "unsupported", "stage": "decode", "reason": "IPC dictionary delta"}:
+            raise ValueError(f"unexpected out-of-scope dictionary delta result: {result}")
 
 
 def verify_official_unsigned(command, inputs):
@@ -282,11 +338,12 @@ def verify(target, official_inputs):
                         raise ValueError("changed wire schema metadata")
         verify_shared_input_id(command)
         verify_replacements(command)
+        verify_deltas(command)
         verify_rejections(command)
         verify_official_unsigned(command, official_inputs)
         health_check(command)
     print(f"{target}: PyArrow validated dictionary File and Stream, full Stream replacements, "
-          "File rejection, and two pinned unsigned cases")
+          "FULL/DELTA/DELTA Stream input, File delta rejection, and two pinned unsigned cases")
 
 
 if __name__ == "__main__":
