@@ -273,6 +273,7 @@ fn WireBytes::write_batches(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
   limits : ReadLimits,
+  allow_replacement~ : Bool,
 ) -> WrittenBlocks raise @arrow.ArrowError {
   let dictionary_fields = []
   if !batches.is_empty() {
@@ -282,8 +283,9 @@ fn WireBytes::write_batches(
       }
     }
   }
-  if 1L + batches.length().to_int64() + dictionary_fields.length().to_int64() >
-    limits.max_messages.to_int64() {
+  let schema_and_records = 1L + batches.length().to_int64()
+  let message_limit = limits.max_messages.to_int64()
+  if schema_and_records + dictionary_fields.length().to_int64() > message_limit {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
   let schema_message = WireBytes::new(limits.max_metadata_bytes)
@@ -293,7 +295,11 @@ fn WireBytes::write_batches(
   output.write_frame(schema_message)
   let dictionaries = []
   let records = []
-  for batch_index, batch in batches {
+  let active : Map[Int32, @arrow.ArrayData] = Map(
+    [],
+    capacity=dictionary_fields.length(),
+  )
+  for batch in batches {
     if batch.schema != schema {
       raise @arrow.Invalid("IPC writer batch schema differs from its container")
     }
@@ -305,27 +311,32 @@ fn WireBytes::write_batches(
     batch.validate_full()
     for index in dictionary_fields {
       let values = batch.columns[index].dictionary.unwrap()
-      if batch_index == 0 {
-        if values.length > limits.max_rows ||
-          values.length > limits.max_values_per_batch {
-          raise @arrow.LimitExceeded("IPC writer dictionary row or value limit")
+      if active.get(index) is Some(previous) {
+        if same_dictionary(previous, values) {
+          continue
         }
-        dictionaries.push(
-          output.write_batch_frame(
-            [values],
-            values.length,
-            limits,
-            dictionary_id=index.to_int64(),
-          ),
-        )
-      } else if !same_dictionary(
-          batches[0].columns[index].dictionary.unwrap(),
-          values,
-        ) {
-        raise @arrow.Unsupported(
-          "IPC writer requires stable dictionaries across batches",
-        )
+        if !allow_replacement {
+          raise @arrow.Unsupported(
+            "IPC writer requires stable dictionaries across batches",
+          )
+        }
       }
+      if schema_and_records + dictionaries.length().to_int64() >= message_limit {
+        raise @arrow.LimitExceeded("IPC writer message limit")
+      }
+      if values.length > limits.max_rows ||
+        values.length > limits.max_values_per_batch {
+        raise @arrow.LimitExceeded("IPC writer dictionary row or value limit")
+      }
+      dictionaries.push(
+        output.write_batch_frame(
+          [values],
+          values.length,
+          limits,
+          dictionary_id=index.to_int64(),
+        ),
+      )
+      active[index] = values
     }
     records.push(output.write_batch_frame(batch.columns, rows, limits))
   }
@@ -348,8 +359,8 @@ fn new_ipc_output() -> WireBytes {
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
 /// excluding BinaryView and Utf8View.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
-/// Every batch must supply the same dictionary values in the same order for
-/// each field.
+/// A change to a field's dictionary emits a full replacement before the
+/// dependent record batch.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
@@ -357,7 +368,14 @@ pub fn write_stream(
   batches : ReadOnlyArray[@arrow.RecordBatch],
 ) -> Bytes raise @arrow.ArrowError {
   let output = new_ipc_output()
-  ignore(output.write_batches(schema, batches, ReadLimits::default()))
+  ignore(
+    output.write_batches(
+      schema,
+      batches,
+      ReadLimits::default(),
+      allow_replacement=true,
+    ),
+  )
   output.write_eos()
   Bytes::from_array(output.bytes[:])
 }

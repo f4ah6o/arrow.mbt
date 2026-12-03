@@ -28,8 +28,9 @@ ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の
 `f4ah6o/arrow/ipc` の `write_stream(schema, batches)` と `write_file(schema, batches)` は、非圧縮の IPC V5 を各形式のバイト列として返す。
 Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間、固定幅バイナリ、Binary、Utf8 と各 large 型に対応する。
 トップレベルの Utf8 辞書列は、8・16・32・64 ビットの符号付き・符号なしインデックス、null、順序フラグを保持する。
-同じフィールドの辞書は、全バッチで値と並び順が一致している必要がある。
-辞書の置換・追加、ネストした辞書列、Utf8 以外の辞書値は `Unsupported` になる。
+Stream はフィールドの辞書の値や並び順が変わると、そのバッチの直前に同じ辞書 ID で辞書全体を出力する。
+File では、フィールドごとに全バッチで辞書の値と並び順が一致している必要がある。
+ネストした辞書列と Utf8 以外の辞書値は `Unsupported` になる。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
 Writer は非圧縮 IPC を出力する。 [File Writer の設計](ARCHITECTURE.md#arrow-006-の-ipc-file-writer)
@@ -65,7 +66,7 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 結果はローカルでは `.conformance/ipc-writer-roundtrip/`、CI ではターゲット別の `writer-roundtrip-*` に記録する。
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
 
-辞書列の Writer は、PyArrow の `dictionary_encode` 入力と公式の符号なし索引付き File・Stream の双方で検証する。
+辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
 この検証は上の 10 入力とは別に行う。
 
 DuckDB-Wasm のブラウザ版がクエリから返した生の IPC Stream も、4 ターゲットと PyArrow で独立に読み取る。
