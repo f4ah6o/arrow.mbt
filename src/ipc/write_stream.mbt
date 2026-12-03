@@ -271,7 +271,12 @@ fn WireBytes::write_batch_frame(
   let body_limit = if columns
     .iter()
     .any(column => {
-      column.data_type is (List({ data_type: Struct(_), .. }) | Map(_, _))
+      match column.data_type {
+        List({ data_type: Struct(_), .. }) | Map(_, _) => true
+        Struct(members) =>
+          members.iter().any(child => child.data_type is List(_))
+        _ => false
+      }
     }) {
     let limit = available_body.min(limits.max_body_bytes)
     preflight_nested_batch(columns, limits.max_metadata_bytes, limit, available)
@@ -448,12 +453,26 @@ fn WireBytes::write_batches(
           let entries = column.children[0].slice(first, length)
           values_left = writer_remaining_values(values_left, entries.length, 3L)
         }
-        Struct(_) =>
+        Struct(_) => {
           values_left = writer_remaining_values(
             values_left,
             rows,
             column.children.length().to_int64(),
           )
+          for child in column.children {
+            if child.data_type is List(_) {
+              // Apply the Struct view before reading the child's offsets.
+              let list = child.slice(column.offset, rows)
+              let (first, length) = list_child_range(list)
+              let leaf = list.children[0].slice(first, length)
+              values_left = writer_remaining_values(
+                values_left,
+                leaf.length,
+                1L,
+              )
+            }
+          }
+        }
         _ => ()
       }
     }
@@ -522,8 +541,9 @@ fn new_ipc_output() -> WireBytes {
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
-/// excluding BinaryView and Utf8View, and top-level List, Struct and List of Struct
-/// with these scalar leaves.
+/// excluding BinaryView and Utf8View. Top-level standard List and Struct may
+/// contain scalar leaves, including List of scalar Struct and Struct with
+/// scalar or standard List-of-scalar members.
 /// Top-level Map columns use Utf8 keys and these same scalar value types.
 /// Their entries and keys must be physically non-null.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.

@@ -41,6 +41,12 @@ List の要素フィールド、Struct のフィールド順、BIGINT、日本�
 SQL と出力のハッシュは [map-provenance.json](map-provenance.json) に記録する。
 `python scripts/ipc_map_writer_reference.py` で、物理バッファを検査し、File と Stream に書き戻してキー順、BIGINT、空 Map と NULL Map を PyArrow で照合する。
 
+`struct-list.arrows` は、[struct-list.sql](struct-list.sql) を同じワーカーで実行して取得した 696 バイトの生の IPC Stream。
+独立したブラウザ採取の結果が一致し、葉に NULL スロットがなく、ボディのパディングがゼロであることを確認した。
+SQL と出力のハッシュは [struct-list-provenance.json](struct-list-provenance.json) に記録する。
+`python scripts/ipc_struct_list_writer_reference.py` で物理バッファを検査し、File と Stream に書き戻して PyArrow と照合する。
+別の合成データでは、複数の List、独立した親・子・葉の妥当性ビット、各階層のスライスを検証する。
+
 ## IPC の再採取
 
 Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。
@@ -59,8 +65,9 @@ node conformance/duckdb-wasm/capture.mjs --list "$deps"
 node conformance/duckdb-wasm/capture.mjs --struct "$deps"
 node conformance/duckdb-wasm/capture.mjs --nested "$deps"
 node conformance/duckdb-wasm/capture.mjs --map "$deps"
+node conformance/duckdb-wasm/capture.mjs --struct-list "$deps"
 ```
 
 依存ディレクトリの後に新規ファイルのパスを指定すると、照合済みのバイト列を保存する。
-`--nested` と `--map` は Chromium を起動し直して 2 回採取し、両方の生バイト列を照合する。
-CI は収録済みの 608、624、744、688、712 バイトの入力を使い、検証時に DuckDB-Wasm や Chromium を必要としない。
+`--nested`、`--map`、`--struct-list` は Chromium を起動し直して 2 回採取し、両方の生バイト列を照合する。
+CI は収録済みの IPC Stream を使い、検証時に DuckDB-Wasm や Chromium を必要としない。

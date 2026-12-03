@@ -182,8 +182,23 @@ fn check_writer_schema(
           scalar => ignore(write_type_tag(scalar))
         }
       }
-      Struct(leaves) =>
-        fields_left -= writer_scalar_fields(leaves, 2, fields_left, limits)
+      Struct(members) => {
+        fields_left -= writer_field_count(
+          members.length(),
+          2,
+          fields_left,
+          limits,
+        )
+        for child in members {
+          match child.data_type {
+            List(element) => {
+              fields_left -= writer_field_count(1, 3, fields_left, limits)
+              ignore(write_type_tag(element.data_type))
+            }
+            scalar => ignore(write_type_tag(scalar))
+          }
+        }
+      }
       Map(entries, _) => {
         field.data_type.validate()
         guard entries.data_type is Struct([key, value]) else {

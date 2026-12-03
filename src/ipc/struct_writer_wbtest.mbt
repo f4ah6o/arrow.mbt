@@ -132,7 +132,9 @@ test "Public Struct Writer and Reader enforce the same default field and value l
 test "File and Stream reject unsupported Struct child layouts at schema emission" {
   let leaf = @arrow.Field::new("leaf", Integer(Int8))
   let nested : Array[@arrow.DataType] = [
-    List(leaf),
+    List(@arrow.Field::new("inner", List(leaf))),
+    List(@arrow.Field::new("inner", Struct([leaf]))),
+    List(@arrow.Field::new("inner", Dictionary(UInt8, Utf8, false))),
     LargeList(leaf),
     ListView(leaf),
     LargeListView(leaf),
