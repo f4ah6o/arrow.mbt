@@ -47,6 +47,12 @@ SQL と出力のハッシュは [struct-list-provenance.json](struct-list-proven
 `python scripts/ipc_struct_list_writer_reference.py` で物理バッファを検査し、File と Stream に書き戻して PyArrow と照合する。
 別の合成データでは、複数の List、独立した親・子・葉の妥当性ビット、各階層のスライスを検証する。
 
+`nested-enum.arrows` は、[nested-enum.sql](nested-enum.sql) の `CREATE TYPE` とクエリを使って採取した 1,416 バイトの生の IPC Stream。
+トップレベルの `region` と `cases` の Struct メンバー `status` がどちらも UInt8 の ENUM インデックスを使う。
+[nested-enum-provenance.json](nested-enum-provenance.json) に SQL と出力のハッシュを記録した。
+`python scripts/ipc_file_nested_dictionary_reference.py` で、両辞書とレコードの全バッファ、妥当性ビット、ゼロパディングを照合する。
+変換した非圧縮 File は PyArrow のバッチ番号による読み取りと、辞書 ID・フッター索引の検査で確認する。
+
 ## IPC の再採取
 
 Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。
@@ -66,8 +72,9 @@ node conformance/duckdb-wasm/capture.mjs --struct "$deps"
 node conformance/duckdb-wasm/capture.mjs --nested "$deps"
 node conformance/duckdb-wasm/capture.mjs --map "$deps"
 node conformance/duckdb-wasm/capture.mjs --struct-list "$deps"
+node conformance/duckdb-wasm/capture.mjs --nested-enum "$deps"
 ```
 
 依存ディレクトリの後に新規ファイルのパスを指定すると、照合済みのバイト列を保存する。
-`--nested`、`--map`、`--struct-list` は Chromium を起動し直して 2 回採取し、両方の生バイト列を照合する。
+`--nested`、`--map`、`--struct-list`、`--nested-enum` は Chromium を起動し直して 2 回採取し、両方の生バイト列を照合する。
 CI は収録済みの IPC Stream を使い、検証時に DuckDB-Wasm や Chromium を必要としない。

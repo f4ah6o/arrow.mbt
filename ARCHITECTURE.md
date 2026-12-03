@@ -223,6 +223,20 @@ PyArrow の File Reader で、空ファイルとゼロ行を含む複数バッ�
 固定幅型の対応は次節の ARROW-007 で広げた。
 辞書と圧縮は、この段階の File・Stream 共に未対応。
 
+## ARROW-025 のネストした Utf8 辞書 File Writer
+
+非圧縮 File のトップレベル `List<Struct<…>>` は、既存スカラーに加え、直接の Struct メンバーに Utf8 辞書を持てる。
+トップレベルの辞書 ID はフィールド位置のまま保持する。
+ネストした辞書には、トップレベルのフィールド数から始まる ID を、列と Struct メンバーの順に割り当てる。
+同じ割り当てをヘッダーとフッターに使い、バッチがある File では ID ごとに一つの辞書フレームとフッターの Block を書く。
+
+比較対象は各バッチに付属する辞書の論理ビューで、値の並び、NULL と空文字を比較する。
+空の List、NULL の親、ゼロ行のバッチでも辞書を比較し、置換が必要な場合は `Unsupported` を返す。
+インデックスは List のオフセットと Struct のビューで選択し、葉自体の妥当性ビットと、NULL の親に隠れた物理インデックスを保持する。
+
+データのバッファを作る前に、選択した値数、辞書の行数、ノード・記述子、パディング込みのボディ、ヘッダーからフッターまでのメッセージ数と総バイト数を検査する。
+[DuckDB-Wasm の採取と PyArrow の照合](conformance/duckdb-wasm/README.md)
+
 ## ARROW-007 の固定幅型 Writer
 
 Float16/32/64、Decimal32/64/128/256、Date、Time、Timestamp、Duration、Interval、FixedSizeBinary を同じ File・Stream Writer に追加した。

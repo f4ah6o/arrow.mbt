@@ -9,12 +9,12 @@ import { dirname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
 const fixtures = new Map([['--list', 'list'], ['--struct', 'struct'], ['--nested', 'nested'],
-  ['--map', 'map'], ['--struct-list', 'struct-list']]);
+  ['--map', 'map'], ['--struct-list', 'struct-list'], ['--nested-enum', 'nested-enum']]);
 const fixtureName = fixtures.get(args[0]);
 if (fixtureName) args.shift();
 const [dependencies, output, ...extra] = args;
 if (!dependencies || dependencies.startsWith('--') || extra.length) {
-  throw new Error('usage: node capture.mjs [--list|--struct|--nested|--map|--struct-list] <npm-project-directory> [new-output-file]');
+  throw new Error('usage: node capture.mjs [--list|--struct|--nested|--map|--struct-list|--nested-enum] <npm-project-directory> [new-output-file]');
 }
 
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));
@@ -25,6 +25,11 @@ const expected = fixtureName
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const sql = await readFile(new URL(`./${fixtureName ?? 'query'}.sql`, import.meta.url));
 assert.equal(hash(sql), expected.sql_sha256, 'SQL SHA-256');
+
+const sqlText = sql.toString('utf8');
+const [setup, query] = fixtureName === 'nested-enum'
+  ? sqlText.split('\n\n')
+  : ['', sqlText];
 
 const dependenciesRequire = createRequire(join(resolve(dependencies), 'package.json'));
 const { build } = dependenciesRequire('esbuild');
@@ -66,7 +71,7 @@ async function capture(origin, repeats) {
     assert.equal(browser.version(), provenance.chromium_version, 'Chromium version');
     const page = await browser.newPage();
     await page.goto(origin);
-    const { version, captures } = await page.evaluate(async ({ query, repeats }) => {
+    const { version, captures } = await page.evaluate(async ({ setup, query, repeats }) => {
       const { AsyncDuckDB, VoidLogger } = await import('/duckdb.mjs');
       const worker = new Worker('/duckdb-browser-base.worker.js');
       const db = new AsyncDuckDB(new VoidLogger(), worker);
@@ -74,6 +79,9 @@ async function capture(origin, repeats) {
         await db.instantiate(location.origin + '/duckdb-base.wasm');
         const conn = await db.connect();
         try {
+          if (setup) {
+            for (const statement of setup.split('\n')) await conn.query(statement);
+          }
           const captures = [];
           for (let i = 0; i < repeats; i++) {
             const raw = await conn.useUnsafe((bindings, id) => bindings.runQuery(id, query));
@@ -86,7 +94,7 @@ async function capture(origin, repeats) {
       } finally {
         await db.terminate();
       }
-    }, { query: sql.toString('utf8'), repeats });
+    }, { setup, query, repeats });
     assert.equal(version, producer.duckdb_version);
     return captures.map((bytes) => Buffer.from(bytes));
   } finally {
@@ -96,7 +104,7 @@ async function capture(origin, repeats) {
 
 try {
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const [first, repeated] = ['nested', 'map', 'struct-list'].includes(fixtureName)
+  const [first, repeated] = ['nested', 'map', 'struct-list', 'nested-enum'].includes(fixtureName)
     ? [...await capture(origin, 1), ...await capture(origin, 1)]
     : await capture(origin, 2);
   const fixture = await readFile(new URL(`./${fixtureName ?? 'ordered-query'}.arrows`, import.meta.url));

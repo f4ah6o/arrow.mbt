@@ -1,16 +1,4 @@
 ///|
-fn WireBytes::write_block_vector(
-  self : WireBytes,
-  blocks : Array[WrittenBlock],
-) -> Int32 raise @arrow.ArrowError {
-  let vector = self.vector(blocks.length(), 24, 8)
-  for index, block in blocks {
-    self.put_block(vector, index, block)
-  }
-  vector
-}
-
-///|
 fn WireBytes::put_block(
   self : WireBytes,
   vector : Int32,
@@ -31,13 +19,16 @@ fn WireBytes::write_footer(
   metadata : ReadOnlyArray[@arrow.KeyValue],
   limits : ReadLimits,
 ) -> Unit raise @arrow.ArrowError {
-  let records = self.prepare_footer(
+  let (dictionaries, records) = self.prepare_footer(
     schema,
-    blocks.dictionaries,
+    blocks.dictionaries.length(),
     blocks.records.length(),
     metadata,
     limits,
   )
+  for index, block in blocks.dictionaries {
+    self.put_block(dictionaries, index, block)
+  }
   for index, block in blocks.records {
     self.put_block(records, index, block)
   }
@@ -47,16 +38,17 @@ fn WireBytes::write_footer(
 fn WireBytes::prepare_footer(
   self : WireBytes,
   schema : @arrow.Schema,
-  dictionary_blocks : Array[WrittenBlock],
+  dictionary_count : Int32,
   record_count : Int32,
   metadata : ReadOnlyArray[@arrow.KeyValue],
   limits : ReadLimits,
-) -> Int32 raise @arrow.ArrowError {
+  nested_ids? : Map[Int32, Map[Int32, Int64]],
+) -> (Int32, Int32) raise @arrow.ArrowError {
   ignore(self.reserve(4))
   let footer = self.table([
     2,
     4,
-    if dictionary_blocks.is_empty() {
+    if dictionary_count == 0 {
       0
     } else {
       4
@@ -70,11 +62,14 @@ fn WireBytes::prepare_footer(
   ])
   self.link(0, footer.pos)
   self.put(footer.slots[0], 2, 4L) // V5
-  let schema_pos = self.write_schema(schema, limits)
+  let schema_pos = self.write_schema(schema, limits, nested_ids?)
   self.link(footer.slots[1], schema_pos)
-  if !dictionary_blocks.is_empty() {
-    let dictionaries = self.write_block_vector(dictionary_blocks)
-    self.link(footer.slots[2], dictionaries)
+  let dictionaries = if dictionary_count != 0 {
+    let vector = self.vector(dictionary_count, 24, 8)
+    self.link(footer.slots[2], vector)
+    vector
+  } else {
+    0
   }
   if record_count.to_int64() * 24L + 4L > self.limit.to_int64() {
     raise @arrow.LimitExceeded("IPC writer byte limit")
@@ -86,12 +81,13 @@ fn WireBytes::prepare_footer(
     self.link(footer.slots[4], metadata_pos)
   }
   self.align(8)
-  records
+  (dictionaries, records)
 }
 
 ///|
 /// Encodes a non-compressed IPC V5 File with footer-indexed record batches.
 /// Supports the same basic column types and limits as `write_stream`.
+/// Also supports Utf8 dictionaries as direct Struct members in a top-level List.
 /// Each dictionary field must have the same values in the same order in all batches.
 /// File footer metadata is separate from schema and field metadata; all require
 /// explicit values, which may be empty.
@@ -114,6 +110,19 @@ fn write_file_with_limits(
 ) -> Bytes raise @arrow.ArrowError {
   if lz4 {
     return write_lz4_file(schema, batches, metadata, limits, output_limit)
+  }
+  if schema.fields
+    .iter()
+    .any(field => {
+      match field.data_type {
+        List({ data_type: Struct(members), .. }) =>
+          members.iter().any(leaf => leaf.data_type is Dictionary(_, Utf8, _))
+        _ => false
+      }
+    }) {
+    return write_file_nested_dictionaries(
+      schema, batches, metadata, limits, output_limit,
+    )
   }
   let output = WireBytes::new(output_limit)
   output.append(b"ARROW1\x00\x00"[:])
@@ -184,9 +193,9 @@ fn write_lz4_file(
   output.append(b"ARROW1\x00\x00"[:])
   output.write_schema_frame(schema, limits)
   let footer = WireBytes::new(limits.max_metadata_bytes)
-  let records = footer.prepare_footer(
+  let (_, records) = footer.prepare_footer(
     schema,
-    [],
+    0,
     batches.length(),
     metadata,
     limits,
