@@ -2,25 +2,11 @@
 priv struct Lz4BatchBudget {
   mut raw : Int64
   mut padded_raw : Int64
+  mut nodes : Int64
   mut descriptors : Int64
+  mut minimum_wire : Int64
   mut nonempty : Int64
   mut largest_buffer : Int64
-}
-
-///|
-priv struct Lz4FileBudget {
-  mut remaining : Int64
-}
-
-///|
-fn Lz4FileBudget::charge(
-  self : Lz4FileBudget,
-  size : Int64,
-) -> Unit raise @arrow.ArrowError {
-  if size > self.remaining {
-    raise @arrow.LimitExceeded("IPC writer LZ4 logical File byte limit")
-  }
-  self.remaining -= size
 }
 
 ///|
@@ -34,14 +20,18 @@ fn Lz4BatchBudget::buffer(
   size : Int64,
   raw_limit : Int64,
 ) -> Unit raise @arrow.ArrowError {
+  // The Reader limits decoded payload bytes; ordinary File size also
+  // includes alignment padding between buffers.
+  let padded = (size + 7L) / 8L * 8L
   if size > raw_limit - self.raw {
     raise @arrow.LimitExceeded("IPC writer LZ4 raw body limit")
   }
   self.descriptors += 1L
   self.raw += size
-  self.padded_raw += (size + 7L) / 8L * 8L
+  self.padded_raw += padded
   if size > 0L {
     self.nonempty += 1L
+    self.minimum_wire += 8L + (size.min(LZ4_MIN_FRAME_BYTES) + 7L) / 8L * 8L
   }
   self.largest_buffer = self.largest_buffer.max(size)
 }
@@ -52,6 +42,7 @@ fn Lz4BatchBudget::column(
   column : @arrow.ArrayData,
   raw_limit : Int64,
 ) -> Unit raise @arrow.ArrowError {
+  self.nodes += 1L
   let kind = column.data_type
   if kind is Null {
     return
@@ -66,6 +57,15 @@ fn Lz4BatchBudget::column(
   }
   self.buffer(validity, raw_limit)
   match kind {
+    List(_) => {
+      self.buffer((rows + 1L) * 4L, raw_limit)
+      let (first, selected) = list_child_range(column)
+      self.column(column.children[0].slice(first, selected), raw_limit)
+    }
+    Struct(_) =>
+      for child in column.children {
+        self.column(child.slice(column.offset, rows), raw_limit)
+      }
     Boolean => self.buffer(bitmap_size, raw_limit)
     Binary | Utf8 | LargeBinary | LargeUtf8 => {
       let width = if kind is (Binary | Utf8) { 4 } else { 8 }
@@ -82,33 +82,50 @@ fn Lz4BatchBudget::column(
 }
 
 ///|
-fn write_lz4_batch(
+fn Lz4BatchBudget::raw_metadata(self : Lz4BatchBudget) -> Int64 {
+  IPC_RECORD_METADATA_BASE + 16L * (self.nodes + self.descriptors)
+}
+
+///|
+// The BodyCompression table and its vtable add eight bytes.
+fn Lz4BatchBudget::wire_metadata(self : Lz4BatchBudget) -> Int64 {
+  self.raw_metadata() + 8L
+}
+
+///|
+fn preflight_lz4_batch(
   columns : ReadOnlyArray[@arrow.ArrayData],
-  wire_limit : Int32,
   raw_limit : Int32,
-  workspace_limit : Int32,
-  logical_budget? : Lz4FileBudget,
-) -> WriteBatch raise @arrow.ArrowError {
+  metadata_limit : Int32,
+) -> Lz4BatchBudget raise @arrow.ArrowError {
   let budget = {
     raw: 0L,
     padded_raw: 0L,
+    nodes: 0L,
     descriptors: 0L,
+    minimum_wire: 0L,
     nonempty: 0L,
     largest_buffer: 0L,
   }
+  // The File schema and each batch have already passed the writer whitelist.
   for column in columns {
     budget.column(column, raw_limit.to_int64())
   }
-  if logical_budget is Some(file_budget) {
-    // Nulls have a FieldNode but no descriptors. Other leaves include their
-    // zero-size descriptors in the ordinary File metadata as well.
-    file_budget.charge(
-      8L +
-      IPC_RECORD_METADATA_BASE +
-      16L * columns.length().to_int64() +
-      16L * budget.descriptors +
-      budget.padded_raw,
-    )
+  if budget.wire_metadata() > metadata_limit.to_int64() {
+    raise @arrow.LimitExceeded("IPC writer LZ4 record metadata limit")
+  }
+  budget
+}
+
+///|
+fn write_lz4_batch(
+  columns : ReadOnlyArray[@arrow.ArrayData],
+  budget : Lz4BatchBudget,
+  wire_limit : Int32,
+  workspace_limit : Int32,
+) -> WriteBatch raise @arrow.ArrowError {
+  if budget.minimum_wire > wire_limit.to_int64() {
+    raise @arrow.LimitExceeded("IPC writer byte limit")
   }
   // The raw builder and its Bytes copy can coexist. The encoded body adds
   // at most one int64 prefix per nonempty buffer because it can store raw.

@@ -5,12 +5,22 @@ fn WireBytes::write_block_vector(
 ) -> Int32 raise @arrow.ArrowError {
   let vector = self.vector(blocks.length(), 24, 8)
   for index, block in blocks {
-    let pos = vector + 4 + index * 24
-    self.put(pos, 8, block.offset)
-    self.put(pos + 8, 4, block.metadata_size)
-    self.put(pos + 16, 8, block.body_size)
+    self.put_block(vector, index, block)
   }
   vector
+}
+
+///|
+fn WireBytes::put_block(
+  self : WireBytes,
+  vector : Int32,
+  index : Int32,
+  block : WrittenBlock,
+) -> Unit {
+  let pos = vector + 4 + index * 24
+  self.put(pos, 8, block.offset)
+  self.put(pos + 8, 4, block.metadata_size)
+  self.put(pos + 16, 8, block.body_size)
 }
 
 ///|
@@ -21,11 +31,32 @@ fn WireBytes::write_footer(
   metadata : ReadOnlyArray[@arrow.KeyValue],
   limits : ReadLimits,
 ) -> Unit raise @arrow.ArrowError {
+  let records = self.prepare_footer(
+    schema,
+    blocks.dictionaries,
+    blocks.records.length(),
+    metadata,
+    limits,
+  )
+  for index, block in blocks.records {
+    self.put_block(records, index, block)
+  }
+}
+
+///|
+fn WireBytes::prepare_footer(
+  self : WireBytes,
+  schema : @arrow.Schema,
+  dictionary_blocks : Array[WrittenBlock],
+  record_count : Int32,
+  metadata : ReadOnlyArray[@arrow.KeyValue],
+  limits : ReadLimits,
+) -> Int32 raise @arrow.ArrowError {
   ignore(self.reserve(4))
   let footer = self.table([
     2,
     4,
-    if blocks.dictionaries.is_empty() {
+    if dictionary_blocks.is_empty() {
       0
     } else {
       4
@@ -41,17 +72,21 @@ fn WireBytes::write_footer(
   self.put(footer.slots[0], 2, 4L) // V5
   let schema_pos = self.write_schema(schema, limits)
   self.link(footer.slots[1], schema_pos)
-  if !blocks.dictionaries.is_empty() {
-    let dictionaries = self.write_block_vector(blocks.dictionaries)
+  if !dictionary_blocks.is_empty() {
+    let dictionaries = self.write_block_vector(dictionary_blocks)
     self.link(footer.slots[2], dictionaries)
   }
-  let records = self.write_block_vector(blocks.records)
+  if record_count.to_int64() * 24L + 4L > self.limit.to_int64() {
+    raise @arrow.LimitExceeded("IPC writer byte limit")
+  }
+  let records = self.vector(record_count, 24, 8)
   self.link(footer.slots[3], records)
   if !metadata.is_empty() {
     let metadata_pos = self.write_metadata(metadata, limits.max_fields)
     self.link(footer.slots[4], metadata_pos)
   }
   self.align(8)
+  records
 }
 
 ///|
@@ -77,28 +112,28 @@ fn write_file_with_limits(
   lz4~ : Bool = false,
   output_limit~ : Int32 = IPC_WRITE_MAX_BYTES,
 ) -> Bytes raise @arrow.ArrowError {
-  let output = WireBytes::new(output_limit)
-  let logical_budget = if lz4 {
-    Some({ remaining: output_limit.to_int64(), })
-  } else {
-    None
+  if lz4 {
+    return write_lz4_file(schema, batches, metadata, limits, output_limit)
   }
+  let output = WireBytes::new(output_limit)
   output.append(b"ARROW1\x00\x00"[:])
   let blocks = output.write_batches(
     schema,
     batches,
     limits,
     allow_replacement=false,
-    logical_budget?,
   )
   output.write_eos()
   let footer = WireBytes::new(limits.max_metadata_bytes)
   footer.write_footer(schema, blocks, metadata, limits)
-  if logical_budget is Some(budget) {
-    // EOS (8 bytes), the footer, and the trailer (10 bytes) have identical
-    // sizes in the uncompressed File.
-    budget.charge(8L + footer.bytes.length().to_int64() + 10L)
-  }
+  output.finish_file(footer)
+}
+
+///|
+fn WireBytes::finish_file(
+  output : WireBytes,
+  footer : WireBytes,
+) -> Bytes raise @arrow.ArrowError {
   output.append_wire(footer)
   output.number(4, footer.bytes.length().to_int64())
   output.append(b"ARROW1"[:])
@@ -107,7 +142,8 @@ fn write_file_with_limits(
 
 ///|
 /// Encodes an IPC V5 File (Feather V2) with LZ4 frame compression per buffer.
-/// Supports the top-level scalar types of `write_file`. Nonempty buffers
+/// Supports the top-level scalar types of `write_file` and standard List
+/// of Struct columns whose members are those scalar types. Nonempty buffers
 /// are stored raw when a frame would not make them smaller.
 /// Both the encoded File and its equivalent uncompressed File are limited
 /// to 64 MiB. Staged compression buffers are bounded together with the bytes
@@ -124,4 +160,86 @@ pub fn write_file_lz4(
     ReadLimits::default(),
     lz4=true,
   )
+}
+
+///|
+fn write_lz4_file(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+  metadata : ReadOnlyArray[@arrow.KeyValue],
+  limits : ReadLimits,
+  output_limit : Int32,
+) -> Bytes raise @arrow.ArrowError {
+  for field in schema.fields {
+    match field.data_type {
+      List({ data_type: Struct(_), .. }) => ()
+      scalar => ignore(write_type_tag(scalar))
+    }
+  }
+  check_writer_schema(schema, limits)
+  if 1L + batches.length().to_int64() > limits.max_messages.to_int64() {
+    raise @arrow.LimitExceeded("IPC writer message limit")
+  }
+  let output = WireBytes::new(output_limit)
+  output.append(b"ARROW1\x00\x00"[:])
+  output.write_schema_frame(schema, limits)
+  let footer = WireBytes::new(limits.max_metadata_bytes)
+  let records = footer.prepare_footer(
+    schema,
+    [],
+    batches.length(),
+    metadata,
+    limits,
+  )
+  let suffix = 8 + footer.bytes.length() + 10 // EOS, footer, trailer
+  let mut logical_left = output_limit.to_int64() -
+    output.bytes.length().to_int64() -
+    suffix.to_int64()
+  if logical_left < 0L {
+    raise @arrow.LimitExceeded("IPC writer LZ4 logical File byte limit")
+  }
+  let budgets = []
+  let mut minimum_wire = 0L
+  for batch in batches {
+    check_writer_batch(batch, schema, limits)
+    let budget = preflight_lz4_batch(
+      batch.columns,
+      limits.max_body_bytes,
+      limits.max_metadata_bytes,
+    )
+    // The ordinary File has the same header, schema, EOS and footer sizes.
+    // Record metadata includes every FieldNode and Buffer, even empty ones.
+    logical_left -= 8L + budget.raw_metadata() + budget.padded_raw
+    if logical_left < 0L {
+      raise @arrow.LimitExceeded("IPC writer LZ4 logical File byte limit")
+    }
+    minimum_wire += 8L + budget.wire_metadata() + budget.minimum_wire
+    budgets.push(budget)
+  }
+  // Keep the already staged footer out of each batch's wire and workspace
+  // budgets. Both builders refer to the same output prefix.
+  let prefix = { ..output, limit: output_limit - suffix, }
+  if minimum_wire > (prefix.limit - prefix.bytes.length()).to_int64() {
+    raise @arrow.LimitExceeded("IPC writer byte limit")
+  }
+  for index, batch in batches {
+    let budget = budgets[index]
+    let available = prefix.limit.to_int64() -
+      prefix.bytes.length().to_int64() -
+      8L -
+      budget.wire_metadata()
+    if available < 0L {
+      raise @arrow.LimitExceeded("IPC writer byte limit")
+    }
+    let block = prefix.write_batch_frame(
+      batch.columns,
+      batch.num_rows,
+      limits,
+      body_limit=available.to_int().min(limits.max_body_bytes),
+      lz4_budget=budget,
+    )
+    footer.put_block(records, index, block)
+  }
+  output.write_eos()
+  output.finish_file(footer)
 }

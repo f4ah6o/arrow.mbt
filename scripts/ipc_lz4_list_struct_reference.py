@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Gate LZ4 File and Feather V2 for standard List of scalar Struct."""
+
+import argparse
+import io
+from pathlib import Path
+from random import Random
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+from pyarrow import feather
+
+from arrow_reference import PYARROW_VERSION
+from conformance import MOONC_VERSION, TARGETS, checked, health_check, invoke, written_payload
+from ipc_list_struct_writer_reference import duckdb_fixture, pyarrow_fixture
+from ipc_lz4_file_reference import compare_buffers, output, record_bodies, require
+from ipc_schema import SchemaBuffer, schema_tables, wire_schema
+from ipc_struct_writer_reference import expected_layout, verify_output
+from typed_array_reference import build_probe
+
+
+def make_file(schema, batches):
+    sink = pa.BufferOutputStream()
+    metadata = pa.KeyValueMetadata([(b"footer", b"\xff\0"), (b"footer", b"")])
+    with pa.ipc.new_file(sink, schema, options=pa.ipc.IpcWriteOptions(compression="lz4"),
+                         metadata=metadata) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
+    return sink.getvalue().to_pybytes()
+
+
+def footer_metadata(payload):
+    (footer, _), _ = schema_tables(payload, "file")
+    return footer.metadata(footer.root(), 4)
+
+
+def require_frames(payload):
+    require(any(buf[8:12] == b"\x04\x22\x4d\x18"
+                for record in record_bodies(payload, True) for buf in record),
+            "PyArrow input needs at least one standard LZ4 frame")
+
+
+def check_nodes(payload, batches):
+    messages = pa.ipc.MessageReader.open_stream(payload[8:])
+    require(next(messages).type == "schema", "missing File schema message")
+    for message, batch in zip(messages, batches, strict=True):
+        require(message.type == "record batch", "expected a record batch")
+        buf = SchemaBuffer(message.metadata)
+        record = buf.ref(buf.root(), 2)
+        vector = buf.ref(record, 1)
+        nodes = [(buf.unpack("<q", pos), buf.unpack("<q", pos + 8))
+                 for pos in range(vector + 4, vector + 4 + 16 * buf.unpack("<I", vector), 16)]
+        require(nodes == expected_layout(batch)[0], "compressed FieldNode order or counts differ")
+
+
+def verify_file(command, compressed, raw, schema, batches, expected_wire, footer):
+    verify_output(raw, "file", schema, batches, expected_wire)
+    require(wire_schema(compressed, "file") == expected_wire, "compressed wire schema differs")
+    require(footer_metadata(compressed) == footer_metadata(raw) == footer,
+            "ordered raw File footer metadata differs")
+    check_nodes(compressed, batches)
+    kinds, _ = compare_buffers(compressed, raw)
+    with pa.ipc.open_file(compressed) as reader:
+        require(reader.schema.equals(schema, check_metadata=True), "compressed schema differs")
+        require(reader.num_record_batches == len(batches), "compressed batch count differs")
+        for index in reversed(range(len(batches))):
+            got = reader.get_batch(index)
+            got.validate(full=True)
+            require(got.equals(batches[index], check_metadata=True),
+                    f"compressed random-access batch {index} differs")
+    table = feather.read_table(io.BytesIO(compressed))
+    require(table.equals(pa.Table.from_batches(batches, schema=schema), check_metadata=True),
+            "Feather V2 table differs")
+    # The probe independently requests batches in reverse before emitting
+    # them in their original order. All ordinary File bytes must match.
+    require(output(command, "file", compressed) == raw, "MoonBit reverse read-back differs")
+    return kinds
+
+
+def representative():
+    # Generate the advisory's general shape without importing its raw buffers.
+    size = 2048
+    lengths = [0 if i % 16 == 1 else 2 for i in range(size)]
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    count = offsets[-1]
+    schema = pa.schema([
+        pa.field("report_id", pa.int64(), nullable=False),
+        pa.field("line_items", pa.list_(pa.field("entry", pa.struct([
+            pa.field("item_id", pa.int64()),
+            pa.field("status", pa.string(), metadata={b"language": b"ja"}),
+            pa.field("flag", pa.bool_()),
+        ]), metadata={b"entry": b""}))),
+        pa.field("token", pa.uint8()),
+    ], metadata={b"fixture": b"arrow-023"})
+    details = pa.StructArray.from_arrays([
+        pa.array([None if i % 19 == 0 else i for i in range(count)], type=pa.int64()),
+        pa.array([None if i % 29 == 0 else "" if i % 31 == 0 else
+                  "日本語の検査完了 / inspection complete " * 2 for i in range(count)]),
+        pa.array([None if i % 13 == 0 else i % 2 == 0 for i in range(count)]),
+    ], fields=list(schema[1].type.value_type),
+        mask=pa.array([i % 17 == 0 for i in range(count)]))
+    items = pa.ListArray.from_arrays(
+        pa.array(offsets, type=pa.int32()), details, type=schema[1].type,
+        mask=pa.array([i % 16 == 0 for i in range(size)]),
+    )
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(range(2**53 + 1, 2**53 + 1 + size), type=pa.int64()), items,
+        pa.Array.from_buffers(pa.uint8(), size, [None, pa.py_buffer(Random(23).randbytes(size))]),
+    ], schema=schema)
+    batch.validate(full=True)
+    return schema, [batch.slice(0, size // 2), batch.slice(size // 2)]
+
+
+def verify(target):
+    with TemporaryDirectory(prefix="arrow-ipc-lz4-list-struct-") as work:
+        command = build_probe(Path(work), target, name="ipc")
+        health_check(command)
+
+        stream, schema, batches = duckdb_fixture()
+        require(len(stream) == 688, "expected the pinned 688-byte DuckDB-Wasm Stream")
+        raw = output(command, "stream-to-file", stream)
+        compressed = output(command, "stream-to-file-lz4", stream)
+        verify_file(command, compressed, raw, schema, batches, wire_schema(stream, "stream"), [])
+
+        schema, batches = pyarrow_fixture()
+        # Exercise three independent offsets in the actual writer input,
+        # plus both a zero-row slice and a zero-row List without offsets.
+        source = make_file(schema, batches)
+        require_frames(source)
+        raw = written_payload(invoke(command, "write", "file-list-struct"))
+        compressed = written_payload(invoke(command, "write", "file-lz4-list-struct"))
+        verify_file(command, compressed, raw, schema, batches, wire_schema(source, "file"), [])
+
+        # PyArrow's compressed IPC File includes zero-row batches and duplicate
+        # raw footer keys. Read it through both MoonBit File writer routes.
+        raw = output(command, "file", source)
+        compressed = output(command, "file-lz4", source)
+        verify_file(command, compressed, raw, schema, batches,
+                    wire_schema(source, "file"), footer_metadata(source))
+
+        schema, batches = representative()
+        sink = io.BytesIO()
+        feather.write_feather(pa.Table.from_batches(batches), sink, version=2,
+                              compression="lz4", chunksize=batches[0].num_rows)
+        source = sink.getvalue()
+        require_frames(source)
+        check_nodes(source, batches)
+        raw = output(command, "file", source)
+        compressed = output(command, "file-lz4", source)
+        kinds = verify_file(command, compressed, raw, schema, batches,
+                            wire_schema(source, "file"), footer_metadata(source))
+        require(kinds == {"empty", "raw", "framed"}, "expected all three buffer storage kinds")
+        require(100 * len(compressed) <= 40 * len(raw), "synthetic LZ4 size exceeds 40%")
+    print(f"{target}: 688-byte DuckDB Stream, sliced masks, PyArrow IPC File and Feather V2 "
+          f"both directions, synthetic {len(compressed)}/{len(raw)} bytes ({len(compressed) / len(raw):.2%})",
+          flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=TARGETS)
+    args = parser.parse_args()
+    require(pa.__version__ == PYARROW_VERSION, f"expected PyArrow {PYARROW_VERSION}")
+    require(f"moonc v{MOONC_VERSION} " in checked(["moon", "version", "--all"]),
+            f"expected MoonBit compiler {MOONC_VERSION}")
+    for target in (args.target,) if args.target else TARGETS:
+        verify(target)
