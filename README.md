@@ -19,8 +19,11 @@ moon test --target all
 `f4ah6o/arrow/ipc` の `read_stream` と `read_file` は IPC のバイト列からスキーマとバッチを返す。
 順次取得には `StreamReader`、バッチ番号での取得には `FileReader` を使える。 [製品 IPC の測定結果](IPC_READER_CONFORMANCE.md) [Reader の設計](ARCHITECTURE.md#arrow-004-の-ipc-reader)
 File と Stream の非圧縮 IPC、および `LZ4_FRAME` と `ZSTD` のバッファ圧縮を読み取れる。
-圧縮されたバッファのみ復号先を確保し、空のバッファと非圧縮扱いのバッファは元のバイト列を参照する。
+圧縮の復号時は圧縮されたバッファに復号先を確保し、空のバッファと非圧縮扱いのバッファは元のバイト列を参照する。
 `ReadLimits.max_body_bytes` は、メッセージごとに格納サイズと圧縮バッファの復号後の合計サイズの両方を制限する。
+Stream Reader はトップレベルの Utf8 辞書に差分を追記し、既読バッチの辞書を保持する。
+差分を適用した辞書のサイズと、ストリーム全体で辞書の結合に使った累積コピー量にも `max_body_bytes` を適用する。
+File Reader は辞書の差分を `Unsupported` として返す。
 ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の設計](ARCHITECTURE.md#arrow-010-の-lz4-ipc-reader) [ZSTD の設計](ARCHITECTURE.md#arrow-011-の-zstd-ipc-reader)
 
 ## IPC Stream と File を書き出す
@@ -67,6 +70,7 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
+同じ検証で、PyArrow が実際に出力した辞書差分を Stream Reader が読み取り、File Reader が拒否することも確認する。
 この検証は上の 10 入力とは別に行う。
 
 DuckDB-Wasm のブラウザ版がクエリから返した生の IPC Stream も、4 ターゲットと PyArrow で独立に読み取る。

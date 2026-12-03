@@ -239,9 +239,29 @@ fn dictionary_batch(
   if !allow_replacement && dictionaries.get(id) is Some(_) {
     raise @arrow.Invalid("IPC File contains replacement dictionaries")
   }
+  dictionaries.set(
+    id,
+    dictionary_values(
+      frame,
+      header.required_table(1),
+      field,
+      dictionaries,
+      limits,
+    ),
+  )
+}
+
+///|
+fn dictionary_values(
+  frame : Frame,
+  batch : Table,
+  field : IpcField,
+  dictionaries : Map[Int64, @arrow.ArrayData],
+  limits : ReadLimits,
+) -> @arrow.ArrayData raise @arrow.ArrowError {
   let (rows, columns) = decode_columns(
     frame,
-    header.required_table(1),
+    batch,
     [field],
     dictionaries,
     limits,
@@ -249,5 +269,5 @@ fn dictionary_batch(
   if columns[0].length != rows {
     raise @arrow.Invalid("IPC dictionary length differs from its batch")
   }
-  dictionaries.set(id, columns[0])
+  columns[0]
 }

@@ -13,6 +13,7 @@ pub struct StreamReader {
   priv layout : IpcSchema
   priv limits : ReadLimits
   priv dictionaries : Map[Int64, @arrow.ArrayData]
+  priv mut dictionary_copy_bytes_left : Int64
   priv mut offset : Int32
   priv mut messages : Int32
 }
@@ -36,6 +37,7 @@ pub fn StreamReader::new(
     layout,
     limits,
     dictionaries: Map([]),
+    dictionary_copy_bytes_left: limits.max_body_bytes.to_int64(),
     offset: frame.next,
     messages: 1,
   }
@@ -55,13 +57,17 @@ pub fn StreamReader::next(
     }
     let batch = match frame.kind {
       2L => {
-        dictionary_batch(
-          frame,
-          self.layout,
-          self.dictionaries,
-          self.limits,
-          true,
-        )
+        if frame.header.flag(2) {
+          self.append_dictionary(frame)
+        } else {
+          dictionary_batch(
+            frame,
+            self.layout,
+            self.dictionaries,
+            self.limits,
+            true,
+          )
+        }
         None
       }
       3L =>
