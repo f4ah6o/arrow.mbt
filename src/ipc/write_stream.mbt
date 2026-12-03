@@ -215,9 +215,11 @@ fn WireBytes::write_batch_frame(
   rows : Int64,
   limits : ReadLimits,
   dictionary_id? : Int64,
+  is_delta~ : Bool = false,
+  body_limit~ : Int32 = output.limit,
 ) -> WrittenBlock raise @arrow.ArrowError {
   let data = {
-    body: WireBytes::new(output.limit - output.bytes.length()),
+    body: WireBytes::new(body_limit.min(output.limit - output.bytes.length())),
     nodes: [],
     buffers: [],
   }
@@ -229,7 +231,13 @@ fn WireBytes::write_batch_frame(
   let tag = if dictionary_id is Some(_) { 2L } else { 3L }
   let message = metadata.write_message(tag, body_size)
   if dictionary_id is Some(id) {
-    let dictionary = metadata.table([8, 4]) // isDelta defaults to false.
+    let dictionary = if is_delta {
+      let table = metadata.table([8, 4, 1])
+      metadata.put(table.slots[2], 1, 1L)
+      table
+    } else {
+      metadata.table([8, 4]) // isDelta defaults to false.
+    }
     metadata.link(message.slots[2], dictionary.pos)
     metadata.put(dictionary.slots[0], 8, id)
     let encoded = metadata.write_record_batch(data, rows)
@@ -250,9 +258,14 @@ fn same_dictionary(
   left : @arrow.ArrayData,
   right : @arrow.ArrayData,
 ) -> Bool raise @arrow.ArrowError {
-  if left.length != right.length {
-    return false
-  }
+  left.length == right.length && dictionary_prefix(left, right)
+}
+
+///|
+fn dictionary_prefix(
+  left : @arrow.ArrayData,
+  right : @arrow.ArrayData,
+) -> Bool raise @arrow.ArrowError {
   // Compare UTF-8 bytes in logical order, ignoring backing offsets and
   // bytes hidden by nulls. None is distinct from a valid empty string.
   let left = @arrow.BinaryArray::new(left)
@@ -268,12 +281,37 @@ fn same_dictionary(
 }
 
 ///|
+fn dictionary_delta_cost(
+  values : @arrow.ArrayData,
+  byte_limit : Int64,
+  copy_bytes_left : Int64,
+) -> Int64? raise @arrow.ArrowError {
+  // The new snapshot has exactly the logical contents that the reader would
+  // merge. Count them before slicing or encoding the tail.
+  let offsets = dictionary_offset_size(values.length)
+  if offsets > byte_limit || dictionary_copy_cost(offsets) > copy_bytes_left {
+    return None
+  }
+  let contents = dictionary_contents([@arrow.BinaryArray::new(values)])
+  let normalized = offsets +
+    contents.data_size +
+    contents.bitmap_size(values.length)
+  let copied = dictionary_copy_cost(normalized)
+  if normalized > byte_limit || copied > copy_bytes_left {
+    None
+  } else {
+    Some(copied)
+  }
+}
+
+///|
 fn WireBytes::write_batches(
   output : WireBytes,
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
   limits : ReadLimits,
   allow_replacement~ : Bool,
+  emit_deltas~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
   let dictionary_fields = []
   if !batches.is_empty() {
@@ -299,6 +337,13 @@ fn WireBytes::write_batches(
     [],
     capacity=dictionary_fields.length(),
   )
+  let body_limit = if emit_deltas {
+    limits.max_body_bytes
+  } else {
+    output.limit
+  }
+  let byte_limit = limits.max_body_bytes.to_int64()
+  let mut copy_bytes_left = byte_limit
   for batch in batches {
     if batch.schema != schema {
       raise @arrow.Invalid("IPC writer batch schema differs from its container")
@@ -311,7 +356,8 @@ fn WireBytes::write_batches(
     batch.validate_full()
     for index in dictionary_fields {
       let values = batch.columns[index].dictionary.unwrap()
-      if active.get(index) is Some(previous) {
+      let previous = active.get(index)
+      if previous is Some(previous) {
         if same_dictionary(previous, values) {
           continue
         }
@@ -328,17 +374,32 @@ fn WireBytes::write_batches(
         values.length > limits.max_values_per_batch {
         raise @arrow.LimitExceeded("IPC writer dictionary row or value limit")
       }
+      let mut payload = values
+      let mut is_delta = false
+      if emit_deltas &&
+        previous is Some(base) &&
+        base.length < values.length &&
+        dictionary_prefix(base, values) &&
+        dictionary_delta_cost(values, byte_limit, copy_bytes_left) is Some(cost) {
+        payload = values.slice(base.length, values.length - base.length)
+        is_delta = true
+        copy_bytes_left -= cost
+      }
       dictionaries.push(
         output.write_batch_frame(
-          [values],
-          values.length,
+          [payload],
+          payload.length,
           limits,
           dictionary_id=index.to_int64(),
+          is_delta~,
+          body_limit~,
         ),
       )
       active[index] = values
     }
-    records.push(output.write_batch_frame(batch.columns, rows, limits))
+    records.push(
+      output.write_batch_frame(batch.columns, rows, limits, body_limit~),
+    )
   }
   { dictionaries, records, }
 }
@@ -367,13 +428,46 @@ pub fn write_stream(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
 ) -> Bytes raise @arrow.ArrowError {
+  write_stream_with_limits(
+    schema,
+    batches,
+    ReadLimits::default(),
+    emit_deltas=false,
+  )
+}
+
+///|
+/// Encodes an uncompressed IPC V5 Stream with opt-in top-level Utf8 dictionary
+/// deltas. Equal dictionaries are reused. A strict logical extension emits
+/// only the appended values when the default reader can merge them within
+/// its cumulative copy budget. Other changes emit full replacements.
+pub fn write_stream_with_dictionary_deltas(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+) -> Bytes raise @arrow.ArrowError {
+  write_stream_with_limits(
+    schema,
+    batches,
+    ReadLimits::default(),
+    emit_deltas=true,
+  )
+}
+
+///|
+fn write_stream_with_limits(
+  schema : @arrow.Schema,
+  batches : ReadOnlyArray[@arrow.RecordBatch],
+  limits : ReadLimits,
+  emit_deltas~ : Bool,
+) -> Bytes raise @arrow.ArrowError {
   let output = new_ipc_output()
   ignore(
     output.write_batches(
       schema,
       batches,
-      ReadLimits::default(),
+      limits,
       allow_replacement=true,
+      emit_deltas~,
     ),
   )
   output.write_eos()

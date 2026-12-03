@@ -2,6 +2,7 @@
 """Check dictionary IPC Reader and Writer behavior against PyArrow."""
 
 import argparse
+import hashlib
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -115,6 +116,10 @@ def verify_messages(payload, file_format, dictionary_ids, batch_count, *, dictio
             if delta_rows is not None and scalar(buf, buf.ref(header, 1), 0, "<q") != delta_rows:
                 raise ValueError("incorrect dictionary delta row count")
         if tag in blocks:
+            header = buf.ref(message, 2)
+            batch = buf.ref(header, 1) if tag == 2 else header
+            if buf.ref(batch, 3) is not None:
+                raise ValueError("unexpected compressed batch body")
             blocks[tag].append((offset, metadata_size, body_size))
         offset += metadata_size + body_size
 
@@ -131,6 +136,13 @@ def verify_messages(payload, file_format, dictionary_ids, batch_count, *, dictio
                       for i in range(count)]
             if actual != expected:
                 raise ValueError(f"incorrect File footer block offsets or lengths for tag {tag}")
+
+
+def index_bytes(indices):
+    width = indices.type.bit_width // 8
+    return memoryview(indices.buffers()[1]).cast("B")[
+        indices.offset * width:(indices.offset + len(indices)) * width
+    ]
 
 
 def verify_readback(payload, file_format, schema, batches):
@@ -152,6 +164,7 @@ def verify_readback(payload, file_format, schema, batches):
                 if isinstance(source, pa.DictionaryArray):
                     if not (column.type == source.type
                             and column.indices.equals(source.indices)
+                            and index_bytes(column.indices) == index_bytes(source.indices)
                             and column.dictionary.equals(source.dictionary)):
                         raise ValueError("changed physical indices or dictionary values")
                 elif not column.equals(source):
@@ -217,6 +230,13 @@ def verify_replacements(command):
                         [(0, None), (2, None)], [(2, None)],
                     ])
     verify_readback(output, "stream", schema, batches)
+    delta = written_payload(invoke(command, "roundtrip", "stream-deltas", payload))
+    verify_messages(delta, "stream", [0, 2], len(batches),
+                    dictionaries_before_batches=[
+                        [(0, None), (2, None)], [(0, None)], [(2, 1)],
+                        [(0, None), (2, None)], [(2, 3)],
+                    ])
+    verify_readback(delta, "stream", schema, batches)
 
     for changed in (batches[1], batch(a, extended, [0, None, 1]), batch(a, empty, [])):
         payload = encode(schema, [batches[0], changed], "stream")
@@ -226,7 +246,7 @@ def verify_replacements(command):
             raise ValueError(f"unexpected File dictionary change result: {result}")
 
 
-def verify_deltas(command):
+def verify_deltas(command, target):
     base = [f"category-{i:04d}" for i in range(2048)]
     extensions = [[], ["日本語", None, "", "unused"], ["日本語", "🧪"]]
     selections = [[2047, 0, None, 2], [2048, 2049, 2050, None], [2052, 2053, 0, 2050]]
@@ -255,6 +275,18 @@ def verify_deltas(command):
     verify_readback(output, "stream", schema, batches)
     if wire_schema(output, "stream") != wire_schema(payload, "stream"):
         raise ValueError("changed dictionary delta wire schema metadata")
+    # Measured from the default writer at 024058e before adding the opt-in path.
+    if hashlib.sha256(output).hexdigest() != "f0d48c618e168cee4d0b77e0f09dc8463d1e841f9002956d8c218e392fa79a27":
+        raise ValueError("default Writer bytes changed")
+    delta = written_payload(invoke(command, "roundtrip", "stream-deltas", payload))
+    verify_messages(delta, "stream", [0, 1], 3, dictionaries_before_batches=frames)
+    verify_readback(delta, "stream", schema, batches)
+    if wire_schema(delta, "stream") != wire_schema(payload, "stream"):
+        raise ValueError("changed opt-in dictionary wire schema metadata")
+    if len(delta) * 2 >= len(output):
+        raise ValueError("expected the delta stream to be less than half the default size")
+    print(f"{target}: PyArrow source {len(payload)} B, MoonBit default {len(output)} B, "
+          f"MoonBit opt-in {len(delta)} B", flush=True)
 
     payload = encode(schema, batches, "file", options=options)
     verify_messages(payload, "file", [0, 1], 3, dictionaries_before_batches=frames)
@@ -336,14 +368,20 @@ def verify(target, official_inputs):
                     verify_readback(output, output_format, schema, batches)
                     if wire_schema(output, output_format) != wire_schema(payload, input_format):
                         raise ValueError("changed wire schema metadata")
+                if input_format == "stream":
+                    delta = written_payload(invoke(command, "roundtrip", "stream-deltas", payload))
+                    default = written_payload(invoke(command, "roundtrip", "stream", payload))
+                    if delta != default:
+                        raise ValueError("opt-in changed Stream bytes without any dictionary changes")
+                    verify_readback(delta, "stream", schema, batches)
         verify_shared_input_id(command)
         verify_replacements(command)
-        verify_deltas(command)
+        verify_deltas(command, target)
         verify_rejections(command)
         verify_official_unsigned(command, official_inputs)
         health_check(command)
     print(f"{target}: PyArrow validated dictionary File and Stream, full Stream replacements, "
-          "FULL/DELTA/DELTA Stream input, File delta rejection, and two pinned unsigned cases")
+          "opt-in Stream deltas, File delta rejection, and two pinned unsigned cases")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,8 @@ fn roundtrip_response(input : Bytes, format : String) -> Json {
       try {
         let bytes = if output_file {
           @ipc.write_file(schema, batches, metadata~)
+        } else if format == "stream-deltas" {
+          @ipc.write_stream_with_dictionary_deltas(schema, batches)
         } else {
           @ipc.write_stream(schema, batches)
         }

@@ -53,34 +53,23 @@ fn merge_dictionary(
   let length = base.length + delta.length
   // Validated Utf8 inputs have Int32-sized offset buffers. Their combined
   // length, offsets, bitmap and value bytes can all be counted in Int64.
-  let offset_size = (length + 1L) * 4L
+  let offset_size = dictionary_offset_size(length)
   if offset_size > byte_limit {
     raise @arrow.LimitExceeded("IPC dictionary delta normalized byte limit")
   }
   let inputs = [@arrow.BinaryArray::new(base), @arrow.BinaryArray::new(delta)]
-  let mut data_size = 0L
-  let mut has_nulls = false
-  for input in inputs {
-    for index in 0L..<input.data.length {
-      match input.get(index) {
-        Some(value) => data_size += value.length.to_int64()
-        None => has_nulls = true
-      }
-    }
-  }
-  let bitmap_size = if has_nulls { (length + 7L) / 8L } else { 0L }
-  let normalized_size = offset_size + data_size + bitmap_size
+  let contents = dictionary_contents(inputs[:])
+  let bitmap_size = contents.bitmap_size(length)
+  let normalized_size = offset_size + contents.data_size + bitmap_size
   if normalized_size > byte_limit {
     raise @arrow.LimitExceeded("IPC dictionary delta normalized byte limit")
   }
-  // Budget writes to the exact-size staging buffers and their immutable
-  // copies, across all dictionary IDs and even across full replacements.
-  let copied = normalized_size * 2L
+  let copied = dictionary_copy_cost(normalized_size)
   if copied > copy_bytes_left {
     raise @arrow.LimitExceeded("IPC stream dictionary delta copy limit")
   }
   let offsets = @buffer.Buffer(capacity=offset_size.to_int())
-  let data = @buffer.Buffer(capacity=data_size.to_int())
+  let data = @buffer.Buffer(capacity=contents.data_size.to_int())
   let bitmap = @buffer.Buffer(capacity=bitmap_size.to_int())
   offsets.write_int_le(0)
   let mut row = 0L
@@ -94,13 +83,13 @@ fn merge_dictionary(
       }
       offsets.write_int_le(data.length())
       row += 1L
-      if has_nulls && (bit == 7 || row == length) {
+      if contents.has_nulls && (bit == 7 || row == length) {
         bitmap.write_byte(bits.to_byte())
         bits = 0
       }
     }
   }
-  let validity = if has_nulls {
+  let validity = if contents.has_nulls {
     Some(
       @arrow.Bitmap::new(@arrow.Buffer::new(bitmap.to_bytes()).view(), length),
     )
@@ -117,4 +106,50 @@ fn merge_dictionary(
     validity?,
   )
   (values, copied)
+}
+
+///|
+fn dictionary_offset_size(length : Int64) -> Int64 {
+  (length + 1L) * 4L
+}
+
+///|
+fn dictionary_copy_cost(normalized_size : Int64) -> Int64 {
+  // Each byte is written to staging and then to an immutable buffer.
+  normalized_size * 2L
+}
+
+///|
+priv struct DictionaryContents {
+  data_size : Int64
+  has_nulls : Bool
+}
+
+///|
+fn DictionaryContents::bitmap_size(
+  self : DictionaryContents,
+  length : Int64,
+) -> Int64 {
+  if self.has_nulls {
+    (length + 7L) / 8L
+  } else {
+    0L
+  }
+}
+
+///|
+fn dictionary_contents(
+  inputs : ArrayView[@arrow.BinaryArray],
+) -> DictionaryContents raise @arrow.ArrowError {
+  let mut data_size = 0L
+  let mut has_nulls = false
+  for input in inputs {
+    for index in 0L..<input.data.length {
+      match input.get(index) {
+        Some(value) => data_size += value.length.to_int64()
+        None => has_nulls = true
+      }
+    }
+  }
+  { data_size, has_nulls, }
 }

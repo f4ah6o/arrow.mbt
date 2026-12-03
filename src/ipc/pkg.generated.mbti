@@ -14,6 +14,8 @@ pub fn write_file(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch], metadata? : 
 
 pub fn write_stream(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch]) -> Bytes raise @arrow.ArrowError
 
+pub fn write_stream_with_dictionary_deltas(@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch]) -> Bytes raise @arrow.ArrowError
+
 // Errors
 
 // Types and methods
