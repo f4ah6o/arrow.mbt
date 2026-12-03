@@ -1,0 +1,100 @@
+// Run from any directory. Dependencies live in a disposable npm project.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+
+const [dependencies, output, ...extra] = process.argv.slice(2);
+if (!dependencies || extra.length) {
+  throw new Error('usage: node capture.mjs <npm-project-directory> [new-output-file]');
+}
+
+const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));
+const { producer } = provenance;
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const sql = await readFile(new URL('./query.sql', import.meta.url));
+assert.equal(hash(sql), provenance.sql_sha256, 'query.sql SHA-256');
+
+const dependenciesRequire = createRequire(join(resolve(dependencies), 'package.json'));
+const { build } = dependenciesRequire('esbuild');
+const { chromium } = dependenciesRequire('playwright');
+const dist = dirname(dependenciesRequire.resolve('@duckdb/duckdb-wasm/dist/duckdb-base.wasm'));
+const manifest = JSON.parse(await readFile(join(dist, '..', 'package.json'), 'utf8'));
+assert.equal(manifest.name, producer.name);
+assert.equal(manifest.version, producer.version);
+for (const [file, expectedHash] of Object.entries(producer.asset_sha256)) {
+  assert.equal(hash(await readFile(join(dist, file))), expectedHash, `${file} SHA-256`);
+}
+
+// The browser entry imports Apache Arrow, but we bypass the query() method
+// that turns the worker result into a JS Table. Bundling only resolves imports.
+const bundle = await build({
+  entryPoints: [join(dist, 'duckdb-browser.mjs')],
+  platform: 'browser', format: 'esm', bundle: true, write: false,
+});
+const assets = new Map([
+  ['/', ['text/html', '<!doctype html><title>DuckDB-Wasm IPC capture</title>']],
+  ['/duckdb.mjs', ['text/javascript', bundle.outputFiles[0].contents]],
+  ['/duckdb-browser-base.worker.js', ['text/javascript',
+    await readFile(join(dist, 'duckdb-browser-base.worker.js'))]],
+  ['/duckdb-base.wasm', ['application/wasm', await readFile(join(dist, 'duckdb-base.wasm'))]],
+]);
+const server = createServer((request, response) => {
+  const asset = assets.get(request.url);
+  if (!asset) {
+    response.writeHead(404).end();
+    return;
+  }
+  response.writeHead(200, { 'Content-Type': asset[0] }).end(asset[1]);
+});
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+let browser;
+try {
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch();
+  assert.equal(browser.version(), provenance.chromium_version, 'Chromium version');
+  const page = await browser.newPage();
+  await page.goto(origin);
+  const { version, captures } = await page.evaluate(async (query) => {
+    const { AsyncDuckDB, VoidLogger } = await import('/duckdb.mjs');
+    const worker = new Worker('/duckdb-browser-base.worker.js');
+    const db = new AsyncDuckDB(new VoidLogger(), worker);
+    try {
+      await db.instantiate(location.origin + '/duckdb-base.wasm');
+      const conn = await db.connect();
+      try {
+        const captures = [];
+        for (let i = 0; i < 2; i++) {
+          const raw = await conn.useUnsafe((bindings, id) => bindings.runQuery(id, query));
+          captures.push(Array.from(raw));
+        }
+        return { version: await db.getVersion(), captures };
+      } finally {
+        await conn.close();
+      }
+    } finally {
+      await db.terminate();
+    }
+  }, sql.toString('utf8'));
+  assert.equal(version, producer.duckdb_version);
+  const [first, repeated] = captures.map((bytes) => Buffer.from(bytes));
+  assert.ok(first.equals(repeated), 'repeated DuckDB-Wasm query emitted different bytes');
+  assert.equal(first.length, provenance.payload_bytes);
+  assert.equal(hash(first), provenance.payload_sha256, 'captured IPC SHA-256');
+  assert.equal(first.subarray(0, 4).toString('hex'), 'ffffffff', 'IPC Stream marker');
+  assert.equal(first.subarray(-8).toString('hex'), 'ffffffff00000000', 'IPC Stream end marker');
+  const fixture = await readFile(new URL('./ordered-query.arrows', import.meta.url));
+  assert.ok(first.equals(fixture), 'captured IPC differs from the repository fixture');
+  if (output) await writeFile(output, first, { flag: 'wx' });
+  console.log(`DuckDB-Wasm ${version}: reproduced ${first.length} raw IPC Stream bytes`);
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    await new Promise((done, fail) => server.close((error) => error ? fail(error) : done()));
+  }
+}

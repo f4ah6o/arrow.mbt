@@ -59,6 +59,8 @@ jobs:
           name: writer-roundtrip-${{ matrix.target }}
           path: product-writer-roundtrip/${{ matrix.target }}.json
           if-no-files-found: error
+      - name: Read a pinned DuckDB-Wasm IPC Stream
+        run: python scripts/duckdb_wasm_reference.py --target "${{ matrix.target }}"
       - name: Measure the product IPC Reader
         run: python scripts/ipc_reader_conformance.py --target "${{ matrix.target }}" --output product-ipc-results
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

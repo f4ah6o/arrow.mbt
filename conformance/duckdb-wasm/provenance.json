@@ -1,0 +1,21 @@
+{
+  "format": "stream",
+  "capture": "AsyncDuckDBConnection.useUnsafe -> AsyncDuckDB.runQuery",
+  "producer": {
+    "name": "@duckdb/duckdb-wasm",
+    "version": "1.33.1-dev115.0",
+    "git_head": "35828b15e8fb189945f41d94b4a460620a30c56f",
+    "integrity": "sha512-aFl1AAn/ZtH5pDp51k1dC2TpT6flnZQN3TjpQD8kKTq7mGB1OG3c/8tR4PwKHqg4tobiqTpLOl9o54UfJX02Xg==",
+    "duckdb_version": "v2.0.0",
+    "asset_sha256": {
+      "duckdb-browser.mjs": "cf6223097a64b908c0973ce86732f0cf4240fb0d7ad6c284512097d9b7d8d199",
+      "duckdb-browser-base.worker.js": "f1ac781cece8d437cb70bd3a104dc7564596325d332821ad517765bde9954cad",
+      "duckdb-base.wasm": "6912101b4a0dff4f6358c22956c06881f02dc495ebdb9b1d5fefb7d179e9b5e6"
+    }
+  },
+  "downstream_pin": "https://github.com/f4ah6o/duckdb.mbt/blob/abf59832addedba41176e22bcf2c0f8e04116aa3/package.json",
+  "chromium_version": "159.0.8154.6",
+  "sql_sha256": "3f6e8a53c4f10f5372dd7d804d4baf4faf2492ccfa2bc5fd1974fcd2e6be81fd",
+  "payload_bytes": 608,
+  "payload_sha256": "80866580928271d29a46847a2c98e24a7a2d3748ec19a4bccfcf208ffa15e5f3"
+}
