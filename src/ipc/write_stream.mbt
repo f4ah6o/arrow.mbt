@@ -514,29 +514,24 @@ fn WireBytes::write_batches(
   limits : ReadLimits,
   allow_replacement~ : Bool,
   emit_deltas~ : Bool = false,
+  nested_dictionaries~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
-  check_writer_schema(schema, limits)
-  let dictionary_fields = []
-  if !batches.is_empty() {
-    for index, field in schema.fields {
-      if field.data_type is Dictionary(_, Utf8, _) {
-        dictionary_fields.push(index)
-      }
-    }
-  }
+  check_writer_schema(schema, limits, nested_dictionaries~)
+  let (fields, nested_ids) = writer_dictionary_fields(schema)
+  let dictionary_fields = if batches.is_empty() { [] } else { fields }
   let schema_and_records = 1L + batches.length().to_int64()
   let message_limit = limits.max_messages.to_int64()
   if schema_and_records + dictionary_fields.length().to_int64() > message_limit {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
-  output.write_schema_frame(schema, limits)
+  output.write_schema_frame(schema, limits, nested_ids~)
   let dictionaries = []
   let records = []
-  let active : Map[Int32, @arrow.ArrayData] = Map(
+  let active : Map[Int64, @arrow.ArrayData] = Map(
     [],
     capacity=dictionary_fields.length(),
   )
-  let body_limit = if emit_deltas {
+  let body_limit = if emit_deltas || nested_dictionaries {
     limits.max_body_bytes
   } else {
     output.limit
@@ -544,18 +539,39 @@ fn WireBytes::write_batches(
   let byte_limit = limits.max_body_bytes.to_int64()
   let mut copy_bytes_left = byte_limit
   for batch in batches {
-    check_writer_batch(batch, schema, limits)
+    check_writer_batch(
+      batch,
+      schema,
+      limits,
+      validate_values=!nested_dictionaries,
+    )
+    let pending = if nested_dictionaries {
+      let pending = output.preflight_stream_dictionary_batch(
+        batch,
+        dictionary_fields,
+        active,
+        limits,
+        message_limit - schema_and_records - dictionaries.length().to_int64(),
+      )
+      batch.validate_full()
+      pending
+    } else {
+      dictionary_fields
+    }
     let rows = batch.num_rows
-    for index in dictionary_fields {
-      let values = batch.columns[index].dictionary.unwrap()
-      let previous = active.get(index)
-      if !writer_dictionary_changed(previous, values, allow_replacement) {
-        continue
+    for field in pending {
+      let values = field.values(batch)
+      let previous = active.get(field.id)
+      if !nested_dictionaries {
+        if !writer_dictionary_changed(previous, values, allow_replacement) {
+          continue
+        }
+        if schema_and_records + dictionaries.length().to_int64() >=
+          message_limit {
+          raise @arrow.LimitExceeded("IPC writer message limit")
+        }
+        check_writer_dictionary_rows(values, limits)
       }
-      if schema_and_records + dictionaries.length().to_int64() >= message_limit {
-        raise @arrow.LimitExceeded("IPC writer message limit")
-      }
-      check_writer_dictionary_rows(values, limits)
       let mut payload = values
       let mut is_delta = false
       if emit_deltas &&
@@ -572,15 +588,22 @@ fn WireBytes::write_batches(
           [payload],
           payload.length,
           limits,
-          dictionary_id=index.to_int64(),
+          dictionary_id=field.id,
           is_delta~,
           body_limit~,
+          preflighted=nested_dictionaries,
         ),
       )
-      active[index] = values
+      active[field.id] = values
     }
     records.push(
-      output.write_batch_frame(batch.columns, rows, limits, body_limit~),
+      output.write_batch_frame(
+        batch.columns,
+        rows,
+        limits,
+        body_limit~,
+        preflighted=nested_dictionaries,
+      ),
     )
   }
   { dictionaries, records, }
@@ -596,8 +619,8 @@ fn WireBytes::write_eos(self : WireBytes) -> Unit raise @arrow.ArrowError {
 const IPC_WRITE_MAX_BYTES : Int32 = 64 * 1024 * 1024
 
 ///|
-fn new_ipc_output() -> WireBytes {
-  WireBytes::new(IPC_WRITE_MAX_BYTES)
+fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
+  WireBytes::new(limit)
 }
 
 ///|
@@ -610,7 +633,9 @@ fn new_ipc_output() -> WireBytes {
 /// Their entries and keys must be physically non-null.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
-/// dependent record batch.
+/// dependent record batch. Direct Utf8 dictionary members of a Struct in a
+/// top-level standard List must retain their logical dictionary values and
+/// order across all batches, including batches with no selected Struct rows.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
@@ -648,15 +673,25 @@ fn write_stream_with_limits(
   batches : ReadOnlyArray[@arrow.RecordBatch],
   limits : ReadLimits,
   emit_deltas~ : Bool,
+  output_limit~ : Int32 = IPC_WRITE_MAX_BYTES,
 ) -> Bytes raise @arrow.ArrowError {
-  let output = new_ipc_output()
+  let nested_dictionaries = !emit_deltas &&
+    has_nested_writer_dictionaries(schema)
+  let output = new_ipc_output(limit=output_limit)
+  // Keep the end marker within the preflight budget for nested streams.
+  let prefix = if nested_dictionaries {
+    { ..output, limit: output_limit - 8, }
+  } else {
+    output
+  }
   ignore(
-    output.write_batches(
+    prefix.write_batches(
       schema,
       batches,
       limits,
       allow_replacement=true,
       emit_deltas~,
+      nested_dictionaries~,
     ),
   )
   output.write_eos()

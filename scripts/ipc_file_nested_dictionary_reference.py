@@ -61,15 +61,15 @@ def verify_body_frames(payload, offset, expected):
     return offset + 8
 
 
-def duckdb_frames(*, file):
-    nonnull = b"" if file else b"\xff"
+def duckdb_frames(*, moonbit):
+    nonnull = b"" if moonbit else b"\xff"
     return [
         (1, None, [], []),
-        (2, 1 if file else 0, [(3, 0)], [nonnull, numbers("i", 0, 5, 7, 9), b"JapanEUUS"]),
-        (2, 3 if file else 1, [(3, 0)], [nonnull, numbers("i", 0, 4, 10, 18), b"openclosedarchived"]),
+        (2, 1 if moonbit else 0, [(3, 0)], [nonnull, numbers("i", 0, 5, 7, 9), b"JapanEUUS"]),
+        (2, 3 if moonbit else 1, [(3, 0)], [nonnull, numbers("i", 0, 4, 10, 18), b"openclosedarchived"]),
         (3, None, [(3, 0), (3, 0), (3, 1), (2, 0), (2, 0), (2, 0)], [
             nonnull, numbers("i", 1, 2, 3), nonnull, b"\x00\x01\x02",
-            b"\x03" if file else b"\xfb", numbers("i", 0, 2, 2, 2),
+            b"\x03" if moonbit else b"\xfb", numbers("i", 0, 2, 2, 2),
             nonnull, nonnull, b"\x00\x01", nonnull, numbers("q", 9007199254740993, 0),
         ]),
     ]
@@ -79,7 +79,7 @@ def duckdb_fixture(payload):
     (buf, table), = schema_tables(payload, "stream")
     assert list(field_dictionary_ids(buf, buf.vector(table, 1))) == [0, 1]
     assert buf.unpack("<I", buf.ref(table, 3)) == 0  # Explicitly empty features.
-    assert verify_body_frames(payload, 0, duckdb_frames(file=False)) == len(payload)
+    assert verify_body_frames(payload, 0, duckdb_frames(moonbit=False)) == len(payload)
     enum = pa.dictionary(pa.uint8(), pa.string())
     schema = pa.schema([
         pa.field("id", pa.int32()), pa.field("region", enum),
@@ -185,8 +185,8 @@ def verify(target, duckdb):
         output = written_payload(invoke(command, "roundtrip", "stream-to-file", duckdb))
         verify_file(output, duckdb, schema, batches, [1, 3])
         footer_length = struct.unpack_from("<i", output, len(output) - 10)[0]
-        assert verify_body_frames(output, 8, duckdb_frames(file=True)) == len(output) - 10 - footer_length
-        for route in ("stream", "stream-deltas", "stream-to-file-lz4"):
+        assert verify_body_frames(output, 8, duckdb_frames(moonbit=True)) == len(output) - 10 - footer_length
+        for route in ("stream-deltas", "stream-to-file-lz4"):
             refused = invoke(command, "roundtrip", route, duckdb)
             assert (refused["kind"], refused["stage"]) == ("unsupported", "roundtrip")
 

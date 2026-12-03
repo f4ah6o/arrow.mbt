@@ -237,6 +237,14 @@ PyArrow の File Reader で、空ファイルとゼロ行を含む複数バッ�
 データのバッファを作る前に、選択した値数、辞書の行数、ノード・記述子、パディング込みのボディ、ヘッダーからフッターまでのメッセージ数と総バイト数を検査する。
 [DuckDB-Wasm の採取と PyArrow の照合](conformance/duckdb-wasm/README.md)
 
+## ARROW-026 のネストした Utf8 辞書 Stream Writer
+
+非圧縮の通常の Stream Writer は ARROW-025 と同じ形と辞書 ID の割り当てを使う。
+先頭バッチがゼロ行でも、各ネスト辞書の全体を先頭の RecordBatch より前に一度だけ書く。
+トップレベルの辞書は、変更があればそのバッチの前に全体を再出力する。
+ネスト辞書を含む Stream では、辞書フレームとレコードフレームのメタデータ、パディング込みのボディ、EOS を含む総バイト数をバッファ確保前に検査する。
+メッセージ上限は、スキーマ、辞書の初回定義と置換、全レコードを合算する。
+
 ## ARROW-007 の固定幅型 Writer
 
 Float16/32/64、Decimal32/64/128/256、Date、Time、Timestamp、Duration、Interval、FixedSizeBinary を同じ File・Stream Writer に追加した。

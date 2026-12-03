@@ -53,6 +53,26 @@ SQL と出力のハッシュは [struct-list-provenance.json](struct-list-proven
 `python scripts/ipc_file_nested_dictionary_reference.py` で、両辞書とレコードの全バッファ、妥当性ビット、ゼロパディングを照合する。
 変換した非圧縮 File は PyArrow のバッチ番号による読み取りと、辞書 ID・フッター索引の検査で確認する。
 
+## MoonBit の Stream をブラウザーに取り込む
+
+固定済みの依存ディレクトリを使い、Arrow worktree の直下で実行する。
+PyArrow 26.0.1 を使う検証スクリプトは全 4 ターゲットで新たに MoonBit プローブをビルドし、既存の `nested-enum.arrows` を入力する。
+4 ターゲットで一致した Stream をファイルに保存する。
+
+```sh
+deps=/tmp/arrow009-duckdb.PSjZn7/.producer
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+timeout 180s "$deps/venv/bin/python" scripts/ipc_stream_nested_dictionary_reference.py \
+  --browser-input "$work/moonbit.arrows"
+timeout 60s node conformance/duckdb-wasm/import-nested-enum.mjs "$deps" "$work/moonbit.arrows"
+```
+
+ブラウザー検証では Playwright がリクエストをインメモリで処理するため、ループバックの HTTP サーバーは不要。
+DuckDB-Wasm v2.0.0 の `insertArrowFromIPCStream` は保存した Stream のバイト列をそのまま受け取る。
+入力の SHA-256、SQL の列型、ENUM の文字列、符号付き BIGINT の正確な文字列表現、空 List と NULL List を照合する。
+Chromium の起動がサンドボックスで拒否される環境では、固定版 Chromium を起動できるホストで同じコマンドを実行する。
+
 ## IPC の再採取
 
 Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。
