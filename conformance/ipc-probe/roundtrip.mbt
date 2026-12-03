@@ -5,8 +5,12 @@ fn roundtrip_response(input : Bytes, format : String) -> Json {
   let decoded = Ok(
     if input_file {
       let reader = @ipc.FileReader::new(@arrow.Buffer::new(input).view())
-      let batches = ReadOnlyArray::makei(reader.num_batches(), index => {
-        reader.get_batch(index)
+      let count = reader.num_batches()
+      let reversed = Array::makei(count, index => {
+        reader.get_batch(count - 1 - index)
+      })
+      let batches = ReadOnlyArray::makei(count, index => {
+        reversed[count - 1 - index]
       })
       (reader.schema, batches, reader.metadata)
     } else {
