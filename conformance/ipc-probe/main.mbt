@@ -1,5 +1,9 @@
 ///|
-fn check_shared(input : Bytes, column : @arrow.ArrayData) -> Unit {
+fn check_shared(
+  input : Bytes,
+  column : @arrow.ArrayData,
+  merged_dictionaries~ : Bool,
+) -> Unit {
   for buffer in column.buffers {
     if !physical_equal(input, buffer.as_bytes_view().data()) {
       abort("IPC value buffer copied")
@@ -11,10 +15,10 @@ fn check_shared(input : Bytes, column : @arrow.ArrayData) -> Unit {
     }
   }
   for child in column.children {
-    check_shared(input, child)
+    check_shared(input, child, merged_dictionaries~)
   }
-  if column.dictionary is Some(dictionary) {
-    check_shared(input, dictionary)
+  if !merged_dictionaries && column.dictionary is Some(dictionary) {
+    check_shared(input, dictionary, merged_dictionaries=false)
   }
 }
 
@@ -131,6 +135,47 @@ fn project(data : @ipc.IpcData) -> Json raise {
 }
 
 ///|
+fn dictionary_snapshot(column : @arrow.ArrayData) -> Json raise {
+  if column.data_type is Dictionary(index, _, _) {
+    let values = column.dictionary.unwrap()
+    let indices = @arrow.ArrayData::new(
+      Integer(index),
+      column.length,
+      offset=column.offset,
+      buffers=column.buffers,
+      validity?=column.validity,
+    )
+    {
+      "type": kind_json(column.data_type),
+      "index_type": kind_json(indices.data_type),
+      "indices": column_json(indices),
+      "value_type": kind_json(values.data_type),
+      "values": column_json(values),
+    }
+  } else {
+    let children = []
+    for child in column.children {
+      children.push(dictionary_snapshot(child))
+    }
+    Json::array(children)
+  }
+}
+
+///|
+fn project_dictionaries(data : @ipc.IpcData) -> Json raise {
+  let batches = []
+  // Observe all batches after reading the whole stream, including older snapshots.
+  for batch in data.batches {
+    let columns = []
+    for column in batch.columns {
+      columns.push(dictionary_snapshot(column))
+    }
+    batches.push(Json::array(columns))
+  }
+  Json::array(batches)
+}
+
+///|
 fn error_json(error : @arrow.ArrowError, stage : String) -> Json {
   let (kind, message) = match error {
     Invalid(message) => ("invalid", message)
@@ -158,23 +203,29 @@ fn run(input : Bytes, format : String, mode : String) -> Json {
   match decoded {
     Err(error) => error_json(error, "decode")
     Ok(data) => {
-      // Keep the zero-copy gate for callers outside the compressed fixtures.
+      // Delta merges allocate dictionary values. Other uncompressed buffers
+      // must still reference the input.
       let compressed = mode == "read-lz4" || mode == "read-zstd"
+      let dictionaries = mode == "read-dictionaries"
       if !compressed {
         for batch in data.batches {
           for column in batch.columns {
-            check_shared(input, column)
+            check_shared(input, column, merged_dictionaries=dictionaries)
           }
         }
       }
       try {
-        if mode == "regression" || compressed {
+        if mode == "regression" || compressed || dictionaries {
           for batch in data.batches {
             batch.validate_full()
           }
         }
         if mode == "regression" {
           { "kind": "ok" }
+        } else if dictionaries {
+          let result = project(data).as_object().unwrap()
+          result.set("dictionaries", project_dictionaries(data))
+          Json::object(result)
         } else {
           project(data)
         }
@@ -204,6 +255,7 @@ fn main {
     args[1] == "read" ||
     args[1] == "read-lz4" ||
     args[1] == "read-zstd" ||
+    args[1] == "read-dictionaries" ||
     args[1] == "write" ||
     args[1] == "roundtrip" ||
     args[1] == "regression" {

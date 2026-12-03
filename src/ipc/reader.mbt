@@ -65,6 +65,7 @@ pub fn StreamReader::next(
             self.limits,
             self.dictionary_copy_bytes_left,
             "IPC stream dictionary delta copy limit",
+            allow_nested=true,
           )
         } else {
           dictionary_batch(
@@ -228,7 +229,13 @@ pub fn FileReader::new(
     let frame = indexed_frame.unwrap()
     if frame.header.flag(2) {
       dictionary_copy_bytes_left = append_dictionary(
-        frame, layout, dictionaries, limits, dictionary_copy_bytes_left, "IPC File dictionary delta copy limit",
+        frame,
+        layout,
+        dictionaries,
+        limits,
+        dictionary_copy_bytes_left,
+        "IPC File dictionary delta copy limit",
+        allow_nested=false,
       )
     } else {
       dictionary_batch(frame, layout, dictionaries, limits, false)
