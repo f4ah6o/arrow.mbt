@@ -6,12 +6,14 @@ fn append_dictionary(
   limits : ReadLimits,
   copy_bytes_left : Int64,
   copy_limit_error : String,
+  allow_nested~ : Bool,
 ) -> Int64 raise @arrow.ArrowError {
   let id = frame.header.number(0, 8, 0L)
   guard layout.dictionaries.get(id) is Some(field) else {
     raise @arrow.Invalid("unknown IPC dictionary id")
   }
-  if field.field.data_type != Utf8 || layout.nested_dictionary_ids.contains(id) {
+  if field.field.data_type != Utf8 ||
+    (!allow_nested && layout.nested_dictionary_ids.contains(id)) {
     raise @arrow.Unsupported("IPC dictionary delta")
   }
   guard dictionaries.get(id) is Some(base) else {

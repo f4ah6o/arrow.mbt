@@ -9,12 +9,13 @@ from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 
-from arrow_reference import PYARROW_VERSION
+from arrow_reference import PYARROW_VERSION, reference, type_descriptor
 from conformance import (
     MOONC_VERSION, ROOT, TARGETS, checked, fetch, health_check, invoke, load_cases, load_inputs,
     written_payload,
 )
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
+from ipc_reader_conformance import column_model, field_model
 from ipc_writer_reference import READERS, verify_framing
 from typed_array_reference import build_probe
 
@@ -69,15 +70,18 @@ def scalar(buf, table, slot, fmt):
     return 0 if offset is None else buf.unpack(fmt, offset)
 
 
+def field_dictionary_ids(buf, fields):
+    for field in fields:
+        if (encoding := buf.ref(field, 4)) is not None:
+            yield scalar(buf, encoding, 0, "<q")
+        yield from field_dictionary_ids(buf, buf.vector(field, 5))
+
+
 def verify_messages(payload, file_format, dictionary_ids, batch_count, *, dictionaries_before_batches=None):
     verify_framing(payload, file_format)
     tables = schema_tables(payload, file_format)
     for buf, schema in tables:
-        ids = [
-            scalar(buf, encoding, 0, "<q")
-            for field in buf.vector(schema, 1)
-            if (encoding := buf.ref(field, 4)) is not None
-        ]
+        ids = list(field_dictionary_ids(buf, buf.vector(schema, 1)))
         if ids != dictionary_ids:
             raise ValueError(f"unexpected dictionary field IDs: {ids}")
         if buf.ref(schema, 3) is not None:
@@ -309,6 +313,92 @@ def verify_deltas(command, target):
         raise ValueError("changed File dictionary delta wire schema metadata")
 
 
+def nested_delta_batches(with_struct):
+    batches = []
+    list_dictionary = ["base", "初"]
+    struct_dictionary = ["", "other"]
+    for step, tail in enumerate(([], ["日本語", None], ["", "🧪"], ["unused", "末尾"], ["last", "終"])):
+        list_dictionary.extend(tail)
+        last = len(list_dictionary) - 1
+        child = pa.DictionaryArray.from_arrays(
+            pa.array([1, last, None, last - 1, 1, 0, 1], type=pa.int16()),
+            pa.array(list_dictionary), ordered=True,
+        )
+        # Keep one physical index under the null List, an empty List, and
+        # both a prefix and a suffix outside the nonzero slice.
+        array = pa.ListArray.from_arrays(
+            [0, 1, 4, 5, 5, 6, 7], child,
+            mask=pa.array([False, False, True, False, False, False]),
+        ).slice(1, 4)
+        columns = [array]
+        names = ["list"]
+        if with_struct:
+            if step:
+                struct_dictionary.append(f"other-{step}")
+            other = pa.DictionaryArray.from_arrays(
+                pa.array([len(struct_dictionary) - 1, None, 0, 1], type=pa.int16()),
+                pa.array(struct_dictionary),
+            )
+            columns.append(pa.StructArray.from_arrays([other], names=["item"]))
+            names.append("struct")
+        batches.append(pa.record_batch(columns, names=names))
+    return batches
+
+
+def nested_dictionary_snapshot(array):
+    if isinstance(array, pa.ListArray):
+        first, last = array.offsets[0].as_py(), array.offsets[-1].as_py()
+        return [nested_dictionary_snapshot(array.values.slice(first, last - first))]
+    if isinstance(array, pa.StructArray):
+        return [nested_dictionary_snapshot(array.field(i)) for i in range(array.type.num_fields)]
+    return {
+        "type": type_descriptor(array.type),
+        "index_type": type_descriptor(array.indices.type),
+        "indices": [None if index is None else str(index) for index in array.indices.to_pylist()],
+        "value_type": type_descriptor(array.dictionary.type),
+        "values": array.dictionary.to_pylist(),
+    }
+
+
+def verify_nested_deltas(command, target):
+    for with_struct in (False, True):
+        batches = nested_delta_batches(with_struct)
+        schema = batches[0].schema
+        ids = [0, 1] if with_struct else [0]
+        full_frames = [[(i, None) for i in ids]] * 5
+        tails = [(0, 2), (1, 1)] if with_struct else [(0, 2)]
+        delta_frames = [full_frames[0]] + [tails] * 4
+        snapshots = [[nested_dictionary_snapshot(column) for column in batch.columns] for batch in batches]
+        full = encode(schema, batches, "stream", options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=False))
+        expected = reference(full, "stream", column_reader=column_model, field_reader=field_model)
+        if invoke(command, "read", "stream", full) != {"kind": "ok", "data": expected}:
+            raise ValueError(f"{target}: nested dictionary full replacements failed the zero-copy gate")
+        delta_options = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True)
+        delta = encode(schema, batches, "stream", options=delta_options)
+        for payload, frames in ((full, full_frames), (delta, delta_frames)):
+            verify_messages(payload, "stream", ids, 5, dictionaries_before_batches=frames)
+            verify_readback(payload, "stream", schema, batches)
+            with pa.ipc.open_stream(payload) as reader:
+                actual = [[nested_dictionary_snapshot(column) for column in batch.columns] for batch in reader]
+            if actual != snapshots:
+                raise ValueError("PyArrow nested dictionary snapshot differs from its input")
+            result = invoke(command, "read-dictionaries", "stream", payload)
+            if result != {"kind": "ok", "data": expected, "dictionaries": snapshots}:
+                raise ValueError(f"{target}: nested dictionary types, indices, or snapshots differ ({result.get('kind')})")
+
+        file = encode(schema, batches, "file", options=delta_options)
+        verify_messages(file, "file", ids, 5, dictionaries_before_batches=delta_frames)
+        result = invoke(command, "read-dictionaries", "file", file)
+        if result != {"kind": "unsupported", "stage": "decode", "reason": "IPC dictionary delta"}:
+            raise ValueError(f"unexpected nested File dictionary delta result: {result}")
+        for route in ("stream", "stream-deltas"):
+            result = invoke(command, "roundtrip", route, delta)
+            if result != {"kind": "unsupported", "stage": "roundtrip", "reason": "IPC writer type"}:
+                raise ValueError(f"unexpected nested dictionary Writer result: {result}")
+        print(f"{target}: PyArrow nested Stream with {len(ids)} dictionary ID(s), "
+              f"5 batches, {len(ids) * 4} delta frames, full {len(full)} B, delta {len(delta)} B", flush=True)
+
+
 def verify_rejections(command):
     arrays = [pa.array([1, 2]).dictionary_encode(),
               pa.ListArray.from_arrays([0, 2], pa.array(["a", "a"]).dictionary_encode())]
@@ -320,11 +410,11 @@ def verify_rejections(command):
             if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
                 raise ValueError(f"unexpected unsupported dictionary type result: {result}")
 
-    # PyArrow also emits deltas for dictionaries outside the Reader's new scope.
+    # Non-Utf8 dictionary deltas remain unsupported, including nested columns.
     for nested in (False, True):
         batches = []
-        for length in (2048, 2049):
-            values = pa.array([str(i) for i in range(length)] if nested else range(length))
+        for length in (2, 3):
+            values = pa.array(range(length))
             column = pa.DictionaryArray.from_arrays(pa.array([length - 1], type=pa.int16()), values)
             if nested:
                 column = pa.ListArray.from_arrays([0, 1], column)
@@ -332,7 +422,7 @@ def verify_rejections(command):
         for file_format in READERS:
             payload = encode(batches[0].schema, batches, file_format,
                              options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True))
-            verify_messages(payload, file_format, [] if nested else [0], 2,
+            verify_messages(payload, file_format, [0], 2,
                             dictionaries_before_batches=[[(0, None)], [(0, 1)]])
             result = invoke(command, "roundtrip", file_format, payload)
             if result != {"kind": "unsupported", "stage": "decode", "reason": "IPC dictionary delta"}:
@@ -392,6 +482,7 @@ def verify(target, official_inputs):
         verify_shared_input_id(command)
         verify_replacements(command)
         verify_deltas(command, target)
+        verify_nested_deltas(command, target)
         verify_rejections(command)
         verify_official_unsigned(command, official_inputs)
         health_check(command)

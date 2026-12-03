@@ -21,9 +21,8 @@ moon test --target all
 File と Stream の非圧縮 IPC、および `LZ4_FRAME` と `ZSTD` のバッファ圧縮を読み取れる。
 圧縮の復号時は圧縮されたバッファに復号先を確保し、空のバッファと非圧縮扱いのバッファは元のバイト列を参照する。
 `ReadLimits.max_body_bytes` は、メッセージごとに格納サイズと圧縮バッファの復号後の合計サイズの両方を制限する。
-両 Reader はトップレベルの Utf8 辞書に差分を追記できる。
-Stream Reader はバッチを読み取った時点の辞書を保持する。
-File Reader はフッターの辞書ベクター順に差分を適用し、すべてのバッチで各 ID の最終辞書を使う。
+Stream Reader は、対応済みのスキーマにあるトップレベルとネストした列の Utf8 辞書に差分を追記し、各バッチを読み取った時点の辞書を保持する。
+File Reader はトップレベルの Utf8 辞書の差分をフッターの辞書ベクター順に適用し、すべてのバッチで各 ID の最終辞書を使う。
 差分を適用した辞書のサイズと、入力全体で辞書の結合に使った累積コピー量にも `max_body_bytes` を適用する。
 ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の設計](ARCHITECTURE.md#arrow-010-の-lz4-ipc-reader) [ZSTD の設計](ARCHITECTURE.md#arrow-011-の-zstd-ipc-reader)
 
@@ -93,7 +92,9 @@ Map の `keys_sorted` と entries、key、value のフィールド定義を保�
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
-同じ検証で、PyArrow が実際に出力した辞書差分を Stream Reader が読み取り、File Reader が拒否することも確認する。
+同じ検証で、PyArrow が出力したトップレベルの Utf8 辞書の差分を両 Reader が読み取ることを確認する。
+標準の `List<Dictionary<Int16, Utf8>>` を含む 5 バッチの Stream では、辞書全体の置換と差分追記の両方を生成し、Stream Reader の型、インデックス、バッチごとの辞書を確認する。
+File Reader はネストした Utf8 辞書の差分を拒否する。
 この検証は上の 10 入力とは別に行う。
 
 DuckDB-Wasm のブラウザ版がクエリから返した生の IPC Stream も、4 ターゲットと PyArrow で独立に読み取る。
