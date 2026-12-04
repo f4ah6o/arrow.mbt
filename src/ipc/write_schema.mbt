@@ -258,8 +258,8 @@ fn WireBytes::write_field(
   nested_members? : Map[Int32, Int64],
 ) -> Int32 raise @arrow.ArrowError {
   let (kind, dictionary) = match field.data_type {
-    Dictionary(indices, Utf8, ordered) =>
-      (@arrow.Utf8, Some((indices, ordered)))
+    Dictionary(indices, (Utf8 | Integer(Int64)) as values, ordered) =>
+      (values, Some((indices, ordered)))
     Dictionary(_, _, _) =>
       raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
     other => (other, None)

@@ -156,7 +156,8 @@ fn WriteBatch::variable(
 ///|
 fn write_fixed_width(kind : @arrow.DataType) -> Int32 raise @arrow.ArrowError {
   match kind {
-    Integer(kind) | Dictionary(kind, Utf8, _) => write_integer_layout(kind).0
+    Integer(kind) | Dictionary(kind, Utf8 | Integer(Int64), _) =>
+      write_integer_layout(kind).0
     FloatingPoint(Half) => 2
     FloatingPoint(Single) | Date32 | Time32(_) | Interval(YearMonth) => 4
     FloatingPoint(Double)
@@ -393,7 +394,23 @@ fn same_dictionary(
   left : @arrow.ArrayData,
   right : @arrow.ArrayData,
 ) -> Bool raise @arrow.ArrowError {
-  left.length == right.length && dictionary_prefix(left, right)
+  if left.length != right.length {
+    return false
+  }
+  if left.data_type is Integer(Int64) {
+    let left = @arrow.PrimitiveArray::signed(left)
+    let right = @arrow.PrimitiveArray::signed(right)
+    // get compares validity and the exact signed value at each logical slot.
+    // Payload bytes under a null do not participate in dictionary identity.
+    for index in 0L..<left.data.length {
+      if left.get(index) != right.get(index) {
+        return false
+      }
+    }
+    true
+  } else {
+    dictionary_prefix(left, right)
+  }
 }
 
 ///|
@@ -583,7 +600,8 @@ fn WireBytes::write_batches(
   nested_dictionaries~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
   let fixed_size_list = has_writer_fixed_size_list(schema)
-  let preflight = nested_dictionaries || fixed_size_list
+  let int64_dictionaries = has_int64_writer_dictionaries(schema)
+  let preflight = nested_dictionaries || fixed_size_list || int64_dictionaries
   let has_views = schema.fields
     .iter()
     .any(field => field.data_type is (BinaryView | Utf8View))
@@ -598,6 +616,9 @@ fn WireBytes::write_batches(
     nested_dictionaries~,
     allow_fixed_size_list=!emit_deltas,
   )
+  if emit_deltas && int64_dictionaries {
+    raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
+  }
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_fields = if batches.is_empty() { [] } else { fields }
   let schema_and_records = 1L + batches.length().to_int64()
@@ -606,7 +627,11 @@ fn WireBytes::write_batches(
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
   // The Stream prefix already excludes the end marker for preflighted writes.
-  let reserved_suffix = if fixed_size_list { Some(0) } else { None }
+  let reserved_suffix = if fixed_size_list || int64_dictionaries {
+    Some(0)
+  } else {
+    None
+  }
   output.write_schema_frame(schema, limits, nested_ids~, reserved_suffix?)
   let dictionaries = []
   let records = []
@@ -718,9 +743,11 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// Top-level FixedSizeList columns support immediate Float32 elements.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
-/// dependent record batch. Direct Utf8 dictionary members of a Struct in a
-/// top-level standard List must retain their logical dictionary values and
-/// order across all batches, including batches with no selected Struct rows.
+/// dependent record batch. Top-level signed Int64 dictionaries retain their
+/// index type and ordering and require the same logical values in every batch.
+/// Direct Utf8 dictionary members of a Struct in a top-level standard List
+/// must retain their logical dictionary values and order across all batches,
+/// including batches with no selected Struct rows.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
@@ -740,8 +767,8 @@ pub fn write_stream(
 /// deltas. Equal dictionaries are reused. A strict logical extension emits
 /// only the appended values when the default reader can merge them within
 /// its cumulative copy budget. Other changes emit full replacements.
-/// Returns Unsupported for top-level BinaryView, Utf8View or FixedSizeList,
-/// even without batches.
+/// Returns Unsupported for top-level BinaryView, Utf8View, FixedSizeList or
+/// signed Int64 dictionaries, even without batches.
 pub fn write_stream_with_dictionary_deltas(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
@@ -766,7 +793,8 @@ fn write_stream_with_limits(
     has_nested_writer_dictionaries(schema)
   let output = new_ipc_output(limit=output_limit)
   // Keep the end marker within the preflight budget.
-  let prefix = if has_writer_fixed_size_list(schema) {
+  let prefix = if has_writer_fixed_size_list(schema) ||
+    has_int64_writer_dictionaries(schema) {
     { ..output, limit: output_limit.max(0) - 8, }
   } else if nested_dictionaries {
     { ..output, limit: output_limit - 8, }
