@@ -110,9 +110,12 @@ fn column_json(column : @arrow.ArrayData) -> Json raise {
 }
 
 ///|
-fn project(data : @ipc.IpcData) -> Json raise {
+fn project(
+  schema : @arrow.Schema,
+  record_batches : ReadOnlyArray[@arrow.RecordBatch],
+) -> Json raise {
   let batches : Array[Json] = []
-  for batch in data.batches {
+  for batch in record_batches {
     let columns = []
     for column in batch.columns {
       columns.push(column_json(column))
@@ -126,8 +129,8 @@ fn project(data : @ipc.IpcData) -> Json raise {
     "kind": "ok",
     "data": {
       "schema": {
-        "fields": fields_json(data.schema.fields),
-        "metadata": metadata(data.schema.metadata),
+        "fields": fields_json(schema.fields),
+        "metadata": metadata(schema.metadata),
       },
       "batches": Json::array(batches),
     },
@@ -162,10 +165,12 @@ fn dictionary_snapshot(column : @arrow.ArrayData) -> Json raise {
 }
 
 ///|
-fn project_dictionaries(data : @ipc.IpcData) -> Json raise {
+fn project_dictionaries(
+  record_batches : ReadOnlyArray[@arrow.RecordBatch],
+) -> Json raise {
   let batches = []
   // Observe all batches after reading the whole stream, including older snapshots.
-  for batch in data.batches {
+  for batch in record_batches {
     let columns = []
     for column in batch.columns {
       columns.push(dictionary_snapshot(column))
@@ -192,23 +197,28 @@ fn error_json(error : @arrow.ArrowError, stage : String) -> Json {
 ///|
 fn run(input : Bytes, format : String, mode : String) -> Json {
   let decoded = Ok(
-    if format == "file" {
-      @ipc.read_file(input)
+    if mode == "read-dictionaries" && format == "file-indexed" {
+      read_indexed_dictionaries(input)
     } else {
-      @ipc.read_stream(input)
+      let data = if format == "file" {
+        @ipc.read_file(input)
+      } else {
+        @ipc.read_stream(input)
+      }
+      (data.schema, data.batches)
     },
   ) catch {
     error => Err(error)
   }
   match decoded {
     Err(error) => error_json(error, "decode")
-    Ok(data) => {
+    Ok((schema, batches)) => {
       // Delta merges allocate dictionary values. Other uncompressed buffers
       // must still reference the input.
       let compressed = mode == "read-lz4" || mode == "read-zstd"
       let dictionaries = mode == "read-dictionaries"
       if !compressed {
-        for batch in data.batches {
+        for batch in batches {
           for column in batch.columns {
             check_shared(input, column, merged_dictionaries=dictionaries)
           }
@@ -216,18 +226,18 @@ fn run(input : Bytes, format : String, mode : String) -> Json {
       }
       try {
         if mode == "regression" || compressed || dictionaries {
-          for batch in data.batches {
+          for batch in batches {
             batch.validate_full()
           }
         }
         if mode == "regression" {
           { "kind": "ok" }
         } else if dictionaries {
-          let result = project(data).as_object().unwrap()
-          result.set("dictionaries", project_dictionaries(data))
+          let result = project(schema, batches).as_object().unwrap()
+          result.set("dictionaries", project_dictionaries(batches))
           Json::object(result)
         } else {
-          project(data)
+          project(schema, batches)
         }
       } catch {
         error =>
@@ -246,6 +256,23 @@ fn run(input : Bytes, format : String, mode : String) -> Json {
       }
     }
   }
+}
+
+///|
+fn read_indexed_dictionaries(
+  input : Bytes,
+) -> (@arrow.Schema, ReadOnlyArray[@arrow.RecordBatch]) raise @arrow.ArrowError {
+  let reader = @ipc.FileReader::new(@arrow.Buffer::new(input).view())
+  let count = reader.num_batches()
+  let batches = []
+  for i in 0..<count {
+    batches.push(reader.get_batch(count - i - 1))
+  }
+  if count > 0 {
+    batches.push(reader.get_batch(count - 1))
+    batches.push(reader.get_batch(0))
+  }
+  (reader.schema, ReadOnlyArray::from_array(batches[:]))
 }
 
 ///|
