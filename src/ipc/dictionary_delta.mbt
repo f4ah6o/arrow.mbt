@@ -12,7 +12,8 @@ fn append_dictionary(
   guard layout.dictionaries.get(id) is Some(field) else {
     raise @arrow.Invalid("unknown IPC dictionary id")
   }
-  if field.field.data_type != Utf8 ||
+  let kind = field.field.data_type
+  if !(kind is (Utf8 | Integer(Int64))) ||
     (!allow_nested && layout.nested_dictionary_ids.contains(id)) {
     raise @arrow.Unsupported("IPC dictionary delta")
   }
@@ -32,15 +33,96 @@ fn append_dictionary(
   if rows == 0L {
     return copy_bytes_left
   }
-  let (merged, copied) = merge_dictionary(
-    base,
-    delta,
-    limits.max_body_bytes.to_int64(),
-    copy_bytes_left,
-    copy_limit_error,
-  )
+  let byte_limit = limits.max_body_bytes.to_int64()
+  let (merged, copied) = if kind is Integer(Int64) {
+    merge_int64_dictionary(
+      base, delta, byte_limit, copy_bytes_left, copy_limit_error,
+    )
+  } else {
+    merge_dictionary(base, delta, byte_limit, copy_bytes_left, copy_limit_error)
+  }
   dictionaries.set(id, merged)
   copy_bytes_left - copied
+}
+
+///|
+fn merge_int64_dictionary(
+  base : @arrow.ArrayData,
+  delta : @arrow.ArrayData,
+  byte_limit : Int64,
+  copy_bytes_left : Int64,
+  copy_limit_error : String,
+) -> (@arrow.ArrayData, Int64) raise @arrow.ArrowError {
+  // The caller checked the combined row limit. Bound the product before
+  // multiplying, and account for validity only if an input slot is null.
+  let length = base.length + delta.length
+  if length > byte_limit / 8L {
+    raise @arrow.LimitExceeded("IPC dictionary delta normalized byte limit")
+  }
+  let data_size = length * 8L
+  let inputs = [base, delta]
+  let has_nulls = inputs.any(input => {
+    if input.validity is Some(bits) {
+      for index in 0L..<input.length {
+        if bits.get(input.offset + index) == Some(false) {
+          break true
+        }
+      } nobreak {
+        false
+      }
+    } else {
+      false
+    }
+  })
+  let bitmap_size = if has_nulls { (length + 7L) / 8L } else { 0L }
+  let normalized_size = data_size + bitmap_size
+  if normalized_size > byte_limit {
+    raise @arrow.LimitExceeded("IPC dictionary delta normalized byte limit")
+  }
+  let copied = dictionary_copy_cost(normalized_size)
+  if copied > copy_bytes_left {
+    raise @arrow.LimitExceeded(copy_limit_error)
+  }
+
+  let data = @buffer.Buffer(capacity=data_size.to_int())
+  for input in inputs {
+    // Copy the exact little-endian slots, including payloads masked by nulls.
+    let slots = input.buffers[0].slice(
+      (input.offset * 8L).to_int(),
+      (input.length * 8L).to_int(),
+    )
+    data.write_bytesview(slots.as_bytes_view())
+  }
+  let validity = if has_nulls {
+    let bitmap = @buffer.Buffer(capacity=bitmap_size.to_int())
+    let mut row = 0L
+    let mut bits = 0
+    for input in inputs {
+      for index in 0L..<input.length {
+        let bit = (row % 8L).to_int()
+        if !input.is_physically_null(index) {
+          bits = bits | (1 << bit)
+        }
+        row += 1L
+        if bit == 7 || row == length {
+          bitmap.write_byte(bits.to_byte())
+          bits = 0
+        }
+      }
+    }
+    Some(
+      @arrow.Bitmap::new(@arrow.Buffer::new(bitmap.to_bytes()).view(), length),
+    )
+  } else {
+    None
+  }
+  let values = @arrow.ArrayData::new(
+    Integer(Int64),
+    length,
+    buffers=[@arrow.Buffer::new(data.to_bytes()).view()],
+    validity?,
+  )
+  (values, copied)
 }
 
 ///|

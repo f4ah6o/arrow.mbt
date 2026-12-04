@@ -356,7 +356,7 @@ def nested_dictionary_snapshot(array):
         "index_type": type_descriptor(array.indices.type),
         "indices": [None if index is None else str(index) for index in array.indices.to_pylist()],
         "value_type": type_descriptor(array.dictionary.type),
-        "values": array.dictionary.to_pylist(),
+        "values": column_model(array.dictionary),
     }
 
 
@@ -428,6 +428,83 @@ def verify_nested_deltas(command, target):
               f"5 batches, {len(ids) * 4} delta frames, {len(file)} B, full and indexed reads", flush=True)
 
 
+def int64_delta_batches(base_size):
+    root = [None, -(2**63), 2**63 - 1, 2**53 + 1]
+    root.extend(2**53 + 8 + i for i in range(base_size - len(root)))
+    nested = [None, 0, -(2**53 + 1), -(2**63)]
+
+    def dictionary(indices, values, *, ordered=False):
+        return pa.DictionaryArray.from_arrays(pa.array(indices, type=pa.int16()),
+                                              pa.array(values, type=pa.int64()), ordered=ordered)
+
+    batches = []
+    for step in range(5):
+        if step:
+            root.append(step)
+            nested.append(100 + step)
+        code = dictionary([len(root) - 1, None, 0, 3], root)
+        # The null List hides a live child index. Its following empty List
+        # spans no children. The final List starts with a null child index.
+        child = dictionary([len(nested) - 1, 1, 3, None, 2], nested, ordered=True)
+        events = pa.ListArray.from_arrays([0, 2, 3, 3, 5], child,
+                                          mask=pa.array([False, True, False, False]))
+        batches.append(pa.record_batch([code, events], names=["code", "event_codes"]))
+    return batches
+
+
+def verify_int64_deltas(command, target, external=None):
+    batches = int64_delta_batches(4096 if external else 12)
+    schema = batches[0].schema
+    full = [(0, None), (1, None)]
+    tail = [(0, 1), (1, 1)]
+    for file_format, emit in (("file", True), ("stream", True), ("stream", False)):
+        if external:
+            payload = (external / f"{file_format}-{emit}.arrow").read_bytes()
+        else:
+            payload = encode(schema, batches, file_format,
+                             options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=emit))
+        verify_messages(payload, file_format, [0, 1], len(batches),
+                        dictionaries_before_batches=[full] + [tail if emit else full] * 4)
+        order = list(range(len(batches)))
+        snapshots = []
+        with READERS[file_format](payload) as reader:
+            assert reader.schema.equals(schema, check_metadata=True)
+            actual = ([reader.get_batch(i) for i in range(reader.num_record_batches)]
+                      if file_format == "file" else list(reader))
+        # Inspect snapshots only after every batch has been read.
+        for batch, original in zip(actual, batches, strict=True):
+            assert batch.to_pylist() == original.to_pylist()
+            assert batch.column(1).offsets.equals(original.column(1).offsets)
+            observed = [nested_dictionary_snapshot(column) for column in batch.columns]
+            expected = [nested_dictionary_snapshot(column) for column in original.columns]
+            if file_format == "file":
+                expected[0]["values"] = column_model(batches[-1].column(0).dictionary)
+                expected[1][0]["values"] = column_model(batches[-1].column(1).values.dictionary)
+            assert observed == expected
+            snapshots.append(expected)
+
+        data = reference(payload, file_format, column_reader=column_model, field_reader=field_model)
+        if file_format == "file":
+            order = order[::-1] + [order[-1], order[0]]
+            assert invoke(command, "read-dictionaries", "file-indexed", payload) == {
+                "kind": "ok",
+                "data": {**data, "batches": [data["batches"][i] for i in order]},
+                "dictionaries": [snapshots[i] for i in order],
+            }
+        mode = "read-dictionaries" if emit else "read"
+        expected = {"kind": "ok", "data": data}
+        if emit:
+            expected["dictionaries"] = snapshots
+        assert invoke(command, mode, file_format, payload) == expected
+        if file_format == "stream" and not emit:
+            assert invoke(command, "read-dictionaries", file_format, payload) == {
+                **expected, "dictionaries": snapshots,
+            }
+    source = "external" if external else "generated"
+    print(f"{target}: {source} Int64 dictionaries, File indexed reads, Stream snapshots "
+          "and full replacements match PyArrow", flush=True)
+
+
 def verify_rejections(command):
     arrays = [pa.array([1, 2]).dictionary_encode(),
               pa.ListArray.from_arrays([0, 2], pa.array(["a", "a"]).dictionary_encode())]
@@ -439,11 +516,11 @@ def verify_rejections(command):
             if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
                 raise ValueError(f"unexpected unsupported dictionary type result: {result}")
 
-    # Non-Utf8 dictionary deltas remain unsupported, including nested columns.
+    # Int32 dictionary deltas remain unsupported, including nested columns.
     for nested in (False, True):
         batches = []
         for length in (2, 3):
-            values = pa.array(range(length))
+            values = pa.array(range(length), type=pa.int32())
             column = pa.DictionaryArray.from_arrays(pa.array([length - 1], type=pa.int16()), values)
             if nested:
                 column = pa.ListArray.from_arrays([0, 1], column)
@@ -512,6 +589,7 @@ def verify(target, official_inputs):
         verify_replacements(command)
         verify_deltas(command, target)
         verify_nested_deltas(command, target)
+        verify_int64_deltas(command, target)
         verify_rejections(command)
         verify_official_unsigned(command, official_inputs)
         health_check(command)
@@ -523,16 +601,31 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--cache", type=Path, default=ROOT / ".conformance")
+    parser.add_argument("--int64-only", action="store_true", help="run the focused Reader checks without the corpus")
+    parser.add_argument("--int64-external", type=Path, help="also compare external PyArrow Int64 reference files")
     args = parser.parse_args()
     if pa.__version__ != PYARROW_VERSION:
         raise ValueError(f"expected PyArrow {PYARROW_VERSION}, got {pa.__version__}")
     if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
         raise ValueError(f"expected MoonBit compiler {MOONC_VERSION}")
+    targets = (args.target,) if args.target else TARGETS
+    if args.int64_only or args.int64_external:
+        for target in targets:
+            with TemporaryDirectory(prefix="arrow-int64-delta-") as temp:
+                command = build_probe(Path(temp), target, name="ipc")
+                health_check(command)
+                if args.int64_only:
+                    verify_int64_deltas(command, target)
+                    verify_rejections(command)
+                if args.int64_external:
+                    verify_int64_deltas(command, target, args.int64_external)
+    if args.int64_only:
+        raise SystemExit(0)
     args.cache.mkdir(parents=True, exist_ok=True)
     corpus = fetch(args.cache.resolve(), "arrow-testing")
     official_inputs = [(case, payload) for case, payload in load_inputs(corpus, load_cases())
                        if case["id"] in OFFICIAL_UNSIGNED]
     if {case["id"] for case, _ in official_inputs} != OFFICIAL_UNSIGNED:
         raise ValueError("missing pinned unsigned dictionary fixture")
-    for target in (args.target,) if args.target else TARGETS:
+    for target in targets:
         verify(target, official_inputs)
