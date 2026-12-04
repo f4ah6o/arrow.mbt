@@ -765,13 +765,13 @@ if __name__ == "__main__":
                         help="run the stable Int64 Writer and Utf8 regression checks without the corpus")
     parser.add_argument("--int64-writer-output", type=Path, help="save the four focused Writer outputs per target")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("this verifier requires Python assertions; disable -O or PYTHONOPTIMIZE")
     if args.int64_writer_only:
         if args.int64_only:
             parser.error("--int64-writer-only conflicts with --int64-only")
         if args.int64_external is not None:
             parser.error("--int64-writer-only conflicts with --int64-external")
-        if not __debug__:
-            parser.error("--int64-writer-only requires Python assertions; disable -O or PYTHONOPTIMIZE")
     elif args.int64_writer_output is not None:
         parser.error("--int64-writer-output requires --int64-writer-only")
     if pa.__version__ != PYARROW_VERSION:
