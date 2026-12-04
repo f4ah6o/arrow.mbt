@@ -660,6 +660,7 @@ fn WireBytes::write_batches(
         active,
         limits,
         message_limit - schema_and_records - dictionaries.length().to_int64(),
+        allow_replacement~,
       )
       batch.validate_full()
       pending
@@ -741,10 +742,9 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// Top-level Map columns use Utf8 keys and these same scalar value types.
 /// Their entries and keys must be physically non-null.
 /// Top-level FixedSizeList columns support immediate Float32 elements.
-/// Top-level Utf8 dictionary columns retain their index type and ordering.
-/// A change to a field's dictionary emits a full replacement before the
-/// dependent record batch. Top-level signed Int64 dictionaries retain their
-/// index type and ordering and require the same logical values in every batch.
+/// Top-level Utf8 and signed Int64 dictionary columns retain their index type
+/// and ordering. Logically equal dictionaries are reused. A change emits a
+/// full replacement before the dependent record batch, including an append.
 /// Direct Utf8 dictionary members of a Struct in a top-level standard List
 /// must retain their logical dictionary values and order across all batches,
 /// including batches with no selected Struct rows.

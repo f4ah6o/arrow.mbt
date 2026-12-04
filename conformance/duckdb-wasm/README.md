@@ -77,6 +77,18 @@ DuckDB-Wasm v2.0.0 の `insertArrowFromIPCStream` は保存した Stream のバ�
 入力の SHA-256、SQL の列型、ENUM の文字列、符号付き BIGINT の正確な文字列表現、空 List と NULL List を照合する。
 Chromium の起動がサンドボックスで拒否される環境では、固定版 Chromium を起動できるホストで同じコマンドを実行する。
 
+符号付き Int64 辞書置換の検証には、同じ依存ディレクトリを使う。
+各ターゲットの通常の Stream を取り込み、パーティションと辞書値ごとの件数、各パーティションの NULL 42 件、BIGINT の型と正確な文字列表現を照合する。
+
+```sh
+"$deps/venv/bin/python" scripts/ipc_dictionary_writer_reference.py \
+  --int64-writer-only --int64-writer-output "$work"
+for target in native js wasm wasm-gc; do
+  timeout 60s node conformance/duckdb-wasm/import-nested-enum.mjs \
+    "$deps" "$work/$target-int64-replacement.arrows" --int64-replacement || exit 1
+done
+```
+
 ## IPC の再採取
 
 Node.js 24.22.3 と npm を使い、リポジトリ直下で実行する。

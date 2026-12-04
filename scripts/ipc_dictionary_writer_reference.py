@@ -518,6 +518,60 @@ INT64_WRITER_INPUTS = {
 }
 
 
+def int64_replacement_reference():
+    # Encode each partition independently, including the two equal B dictionaries.
+    a = [-(2**63), 2**53 + 1, 42]
+    b = [2**53 + 1, -(2**53 + 1), 42]
+    batches = []
+    for part, domain in enumerate((a, b, b, [*b, 2**63 - 1], a)):
+        values = [*domain, *(None if i % 97 == 0 else domain[i % len(domain)]
+                             for i in range(len(domain), 4096))]
+        plain = pa.array(values, type=pa.int64())
+        column = pc.dictionary_encode(plain)
+        assert column.type == pa.dictionary(pa.int32(), pa.int64())
+        assert column.null_count == 42
+        assert column.dictionary.to_pylist() == domain
+        assert column.dictionary_decode().equals(plain)
+        slices = pa.array([part] * len(column), type=pa.int32())
+        batches.append(pa.record_batch([column, slices], names=["category_id", "slice_id"]))
+    schema = batches[0].schema
+    payload = encode(schema, batches, "stream")
+    if (len(payload), hashlib.sha256(payload).hexdigest()) != (
+        168344, "fb0fdb1b5846ea68e9aff531c463ddf6f021aa9998c631819cc27623b0a74ef4",
+    ):
+        raise ValueError("regenerated PyArrow Int64 replacement Stream differs from the pinned input")
+    return payload, schema, batches
+
+
+def verify_int64_replacements(command, target, output_dir=None):
+    payload, schema, batches = int64_replacement_reference()
+    frames = [[(0, None)], [(0, None)], [], [(0, None)], [(0, None)]]
+    output = written_payload(invoke(command, "roundtrip", "stream", payload))
+    expected = {
+        "kind": "ok",
+        "data": reference(payload, "stream", column_reader=column_model, field_reader=field_model),
+        "dictionaries": [[nested_dictionary_snapshot(batch.column(0)), []] for batch in batches],
+    }
+    for stream in (payload, output):
+        verify_messages(stream, "stream", [0], 5, dictionaries_before_batches=frames)
+        verify_readback(stream, "stream", schema, batches)
+        assert invoke(command, "read-dictionaries", "stream", stream) == expected
+    assert wire_schema(output, "stream") == wire_schema(payload, "stream")
+
+    assert invoke(command, "roundtrip", "stream-to-file", payload) == {
+        "kind": "unsupported", "stage": "roundtrip",
+        "reason": "IPC writer requires stable dictionaries across batches",
+    }
+    for stream in (payload, encode(schema, [], "stream")):
+        assert invoke(command, "roundtrip", "stream-deltas", stream) == {
+            "kind": "unsupported", "stage": "roundtrip",
+            "reason": "IPC writer requires Utf8 dictionary values",
+        }
+    if output_dir is not None:
+        (output_dir / f"{target}-int64-replacement.arrows").write_bytes(output)
+    print(f"{target}: 5 × 4096 rows and 4 full Int64 dictionaries match PyArrow", flush=True)
+
+
 def verify_int64_writer(command, target, output_dir=None):
     codes = [-(2**63), -(2**53 + 1), -14, 0, 42, 2**53 + 1, 2**63 - 1]
     plain = pa.array([None if i % 97 == 0 else codes[i % len(codes)] for i in range(16384)],
@@ -619,14 +673,18 @@ def verify_int64_writer_edges(command):
             update[position] = pa.DictionaryArray.from_arrays(
                 original.indices, pa.array(changed, type=pa.int64()), ordered=original.type.ordered,
             )
-            # Even the dictionary referenced by a zero-row batch must stay stable.
+            # A zero-row batch still carries its dictionary.
             changed_batch = pa.record_batch(update, schema=schema).slice(0, 0)
             payload = encode(schema, [batch, changed_batch], "stream")
-            for route in ("stream", "stream-to-file"):
-                assert invoke(command, "roundtrip", route, payload) == {
-                    "kind": "unsupported", "stage": "roundtrip",
-                    "reason": "IPC writer requires stable dictionaries across batches",
-                }
+            output = written_payload(invoke(command, "roundtrip", "stream", payload))
+            verify_messages(output, "stream", ids, 2, dictionaries_before_batches=[
+                [(dictionary_id, None) for dictionary_id in ids], [(position, None)],
+            ])
+            verify_readback(output, "stream", schema, [batch, changed_batch])
+            assert invoke(command, "roundtrip", "stream-to-file", payload) == {
+                "kind": "unsupported", "stage": "roundtrip",
+                "reason": "IPC writer requires stable dictionaries across batches",
+            }
 
 
 def verify_nested_int64_writer_rejection(command):
@@ -748,6 +806,7 @@ def verify(target, official_inputs):
         verify_nested_deltas(command, target)
         verify_int64_deltas(command, target)
         verify_int64_writer(command, target)
+        verify_int64_replacements(command, target)
         verify_rejections(command)
         verify_official_unsigned(command, official_inputs)
         health_check(command)
@@ -762,8 +821,8 @@ if __name__ == "__main__":
     parser.add_argument("--int64-only", action="store_true", help="run the focused Reader checks without the corpus")
     parser.add_argument("--int64-external", type=Path, help="also compare external PyArrow Int64 reference files")
     parser.add_argument("--int64-writer-only", action="store_true",
-                        help="run the stable Int64 Writer and Utf8 regression checks without the corpus")
-    parser.add_argument("--int64-writer-output", type=Path, help="save the four focused Writer outputs per target")
+                        help="run the Int64 Writer and Utf8 regression checks without the corpus")
+    parser.add_argument("--int64-writer-output", type=Path, help="save the focused Writer outputs per target")
     args = parser.parse_args()
     if not __debug__:
         parser.error("this verifier requires Python assertions; disable -O or PYTHONOPTIMIZE")
@@ -787,6 +846,7 @@ if __name__ == "__main__":
                 command = build_probe(Path(temp), target, name="ipc")
                 health_check(command)
                 verify_int64_writer(command, target, args.int64_writer_output)
+                verify_int64_replacements(command, target, args.int64_writer_output)
                 verify_replacements(command)
                 verify_deltas(command, target)
                 verify_rejections(command)

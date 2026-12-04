@@ -85,6 +85,7 @@ fn WireBytes::preflight_stream_dictionary_batch(
   active : Map[Int64, @arrow.ArrayData],
   limits : ReadLimits,
   messages_left : Int64,
+  allow_replacement~ : Bool,
 ) -> Array[WriterDictionaryField] raise @arrow.ArrowError {
   let mut wire_left = (output.limit - output.bytes.length()).to_int64() -
     preflight_batch_size(
@@ -103,7 +104,9 @@ fn WireBytes::preflight_stream_dictionary_batch(
     if writer_dictionary_changed(
         active.get(field.id),
         values,
-        field.leaf_index is None && values.data_type is Utf8,
+        allow_replacement &&
+        field.leaf_index is None &&
+        values.data_type is (Utf8 | Integer(Int64)),
       ) {
       if pending.length().to_int64() >= messages_left {
         raise @arrow.LimitExceeded("IPC writer message limit")

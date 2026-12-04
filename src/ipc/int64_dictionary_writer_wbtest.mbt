@@ -101,6 +101,107 @@ test "Int64 writer compares sliced logical values and writes raw fixed-width slo
 }
 
 ///|
+test "ordinary Int64 Stream preflights only initial and changed full dictionaries" {
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("category", Dictionary(Int8, Integer(Int64), true)),
+  ])
+  let a = int64_writer_batch(
+    schema,
+    int64_delta_values(
+      [-9007199254740993L, 5L, 9007199254740993L],
+      validity=b"\x05",
+    ),
+  )
+  let b = int64_writer_batch(
+    schema,
+    int64_delta_values(
+      [9007199254740993L, 6L, -9007199254740993L],
+      validity=b"\x05",
+    ),
+  )
+  let equal_b = int64_writer_batch(
+    schema,
+    int64_delta_values(
+      [9007199254740993L, 7L, -9007199254740993L],
+      validity=b"\x05",
+    ),
+  )
+  let extended = int64_writer_batch(
+    schema,
+    int64_delta_values(
+      [9007199254740993L, 6L, -9007199254740993L, 9223372036854775807L],
+      validity=b"\x0d",
+    ),
+  )
+  let batches : ReadOnlyArray[@arrow.RecordBatch] = [a, b, equal_b, extended, a]
+  let limits = { ..ReadLimits::default(), max_messages: 10, }
+  fn write(
+    batches : ReadOnlyArray[@arrow.RecordBatch],
+    limits : ReadLimits,
+    output_limit : Int32,
+  ) -> Bytes raise @arrow.ArrowError {
+    write_stream_with_limits(
+      schema,
+      batches,
+      limits,
+      emit_deltas=false,
+      output_limit~,
+    )
+  }
+  let output = write(batches, limits, IPC_WRITE_MAX_BYTES)
+  let view = @arrow.Buffer::new(output).view()
+  let mut offset = 0
+  let mut records = 0
+  let frames = []
+  let mut return_bytes = 0
+  while frame_at(view, offset, limits) is Some(frame) {
+    if frame.kind == 2L {
+      assert_eq(frame.header.number(0, 8, 0L), 0L)
+      assert_false(frame.header.flag(2))
+      frames.push((records, frame.header.required_table(1).number(0, 8, 0L)))
+      if records == 4 {
+        return_bytes = frame.next - offset
+      }
+    } else if frame.kind == 3L {
+      records += 1
+    }
+    offset = frame.next
+  }
+  assert_eq(records, 5)
+  assert_eq(frames, [(0, 3L), (1, 3L), (3, 4L), (4, 3L)])
+  assert_eq(write(batches, limits, output.length()), output)
+  let one_fewer = { ..limits, max_messages: 9, }
+  assert_true(
+    (Ok(write(batches, one_fewer, output.length())) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer message limit")),
+  )
+  let reuse_bytes = output.length() - return_bytes
+  let reused = write(
+    [a, b, equal_b, extended, extended],
+    one_fewer,
+    reuse_bytes,
+  )
+  assert_eq(reused.length(), reuse_bytes)
+  assert_true(
+    (Ok(write(batches, limits, output.length() - 1)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer byte limit")),
+  )
+  let decoded = read_stream(output)
+  for i, batch in batches {
+    assert_true(
+      same_dictionary(
+        decoded.batches[i].columns[0].dictionary.unwrap(),
+        batch.columns[0].dictionary.unwrap(),
+      ),
+    )
+  }
+}
+
+///|
 test "opt-in Writer preserves the existing View rejection for mixed schemas" {
   let schema = @arrow.Schema::new([
     @arrow.Field::new("category", Dictionary(Int8, Integer(Int64), false)),
