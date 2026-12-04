@@ -45,7 +45,7 @@ File では、フィールドごとに全バッチで辞書の値と並び順が
 `write_stream_with_dictionary_deltas` と `write_file_lz4` はネストした辞書に対して `Unsupported` を返す。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
-`write_file_lz4(schema, batches)` は、View 以外の対応済みトップレベルのスカラー列と、同じスカラー型のフィールドを持つ標準 `List<Struct<…>>` 列を Feather V2 互換の IPC File に書き出す。
+`write_file_lz4(schema, batches)` は、View 以外の対応済みスカラー列と、同じスカラー型を葉に持つトップレベルの標準 `List<scalar>` および `List<Struct<…>>` 列を Feather V2 互換の IPC File に書き出す。
 List と Struct の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
 バッファごとに LZ4 フレームと元のバイト列のうち小さい方を格納する。
 圧縮後の File と、全レコードを非圧縮で格納した場合の File は、どちらも 64 MiB まで。

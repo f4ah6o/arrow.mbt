@@ -86,7 +86,7 @@ def expected_layout(batch):
                 if data[bit // 8] & (1 << (bit % 8)):
                     values[index // 8] |= 1 << (index % 8)
             buffers.append(bytes(values))
-        elif at.is_integer(kind):
+        elif at.is_integer(kind) or at.is_floating(kind):
             width = kind.bit_width // 8
             start = column.offset * width
             buffers.append(bytes(column.buffers()[1][start:start + length * width]))

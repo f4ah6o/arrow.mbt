@@ -142,9 +142,10 @@ fn WireBytes::finish_file(
 
 ///|
 /// Encodes an IPC V5 File (Feather V2) with LZ4 frame compression per buffer.
-/// Supports the top-level scalar types of `write_file` except BinaryView and
-/// Utf8View, and standard List of Struct with supported scalar members. Nonempty buffers
-/// are stored raw when a frame would not make them smaller.
+/// Supports the scalar types of `write_file` except BinaryView and Utf8View,
+/// as top-level fields, as elements of a top-level List, or as members of a
+/// Struct inside a top-level List. Nonempty buffers are stored raw when a
+/// frame would not make them smaller.
 /// Both the encoded File and its equivalent uncompressed File are limited
 /// to 64 MiB. Staged compression buffers are bounded together with the bytes
 /// already written.
@@ -173,6 +174,7 @@ fn write_lz4_file(
   for field in schema.fields {
     match field.data_type {
       List({ data_type: Struct(_), .. }) => ()
+      List(element) => ignore(write_type_tag(element.data_type))
       scalar => ignore(write_type_tag(scalar))
     }
   }

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Gate LZ4 File and Feather V2 for standard List of scalar Struct."""
+"""Gate LZ4 File and Feather V2 for standard Lists of scalars and Structs."""
 
 import argparse
+import hashlib
 import io
+import json
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
-from pyarrow import feather
+from pyarrow import feather, json as arrow_json
 
 from arrow_reference import PYARROW_VERSION
 from conformance import MOONC_VERSION, TARGETS, checked, health_check, invoke, written_payload
+from duckdb_wasm_reference import load_payload
 from ipc_list_struct_writer_reference import duckdb_fixture, pyarrow_fixture
 from ipc_lz4_file_reference import compare_buffers, output, record_bodies, require
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
@@ -113,6 +116,106 @@ def representative():
     return schema, [batch.slice(0, size // 2), batch.slice(size // 2)]
 
 
+def scalar_feather():
+    # Reproduce the pinned producer's JSON-to-default-Feather path.
+    def row(index):
+        if index % 101 == 0:
+            readings = None
+        elif index % 107 == 0:
+            readings = []
+        else:
+            readings = [None if j == 5 and index % 3 == 0 else float(index % 8)
+                        for j in range(40)]
+        return {"window_id": index + 2**53, "readings": readings}
+
+    rows = [row(i) for i in range(2048)]
+    lines = b"".join((json.dumps(value, separators=(",", ":")) + "\n").encode() for value in rows)
+    table = arrow_json.read_json(io.BytesIO(lines))
+    schema = pa.schema([pa.field("window_id", pa.int64()), pa.field("readings", pa.list_(pa.float64()))])
+    require(table.schema.equals(schema, check_metadata=True), "JSON schema differs")
+    table.validate(full=True)
+    require(table.to_pylist() == rows, "JSON values differ")
+    sink = io.BytesIO()
+    feather.write_feather(table, sink, chunksize=1024)
+    source = sink.getvalue()
+    require(len(source) == 37298 and hashlib.sha256(source).hexdigest() ==
+            "11fe43eb4d937c9fe6fe5e4b4574ca32892f0cf135e476c3dfa48e4dd82b23b2",
+            "PyArrow 26.0.1 default Feather bytes differ from the pinned producer")
+    batches = table.to_batches(max_chunksize=1024)
+    with pa.ipc.open_file(source) as reader:
+        require(reader.num_record_batches == 2, "expected two source Feather batches")
+        for index, batch in enumerate(batches):
+            actual = reader.get_batch(index)
+            actual.validate(full=True)
+            require(actual.equals(batch, check_metadata=True), "source Feather batch differs")
+    require_frames(source)
+    check_nodes(source, batches)
+    return source, schema, batches
+
+
+def sliced_utf8():
+    item = pa.field("item", pa.string(), metadata={b"leaf": b"\xff\0"})
+    field = pa.field("items", pa.list_(item), metadata={b"parent": b"list"})
+    schema = pa.schema([field], metadata={b"schema": b""})
+    # The raw layout verifier checks both hidden strings, the null child,
+    # and both sets of rebased offsets against the actual MoonBit slice.
+    values = pa.array(["日本語", None, "hidden list " * 20, "another hidden", "", "tail"])
+    column = pa.ListArray.from_arrays(
+        [0, 2, 4, 4, 6], values, type=field.type, mask=pa.array([False, True, False, False]),
+    )
+    batch = pa.RecordBatch.from_arrays([column], schema=schema)
+    return schema, [batch, batch.slice(2, 0)]
+
+
+def verify_repeated_index(command, payload, schema, batches, expected_wire, footer):
+    # One FileReader reads every index in reverse, then reads them all again
+    # in forward order. Check physical values as well as logical equality.
+    repeated = output(command, "file-repeat", payload)
+    verify_output(repeated, "file", schema, batches[::-1] + batches, expected_wire)
+    require(footer_metadata(repeated) == footer, "repeat read-back footer metadata differs")
+
+
+def verify_scalar_lists(command):
+    stream = load_payload(fixture="list")
+    duck_schema = pa.schema([
+        pa.field("label", pa.string()), pa.field("entries", pa.list_(pa.field("l", pa.int64()))),
+    ])
+    with pa.ipc.open_stream(stream) as reader:
+        require(reader.schema.equals(duck_schema, check_metadata=True), "DuckDB List schema differs")
+        batch, = list(reader)
+    batch.validate(full=True)
+    require(len(stream) == 624 and batch.to_pylist() == [
+        {"label": "recent", "entries": [9007199254740993, None, -1]},
+        {"label": "empty", "entries": []},
+        {"label": "unknown", "entries": None},
+    ], "DuckDB List source differs from the captured query")
+    raw = output(command, "stream-to-file", stream)
+    compressed = output(command, "stream-to-file-lz4", stream)
+    expected_wire = wire_schema(stream, "stream")
+    verify_file(command, compressed, raw, duck_schema, [batch], expected_wire, [])
+    verify_repeated_index(command, compressed, duck_schema, [batch], expected_wire, [])
+
+    schema, batches = sliced_utf8()
+    expected_wire = wire_schema(make_file(schema, batches), "file")
+    raw = written_payload(invoke(command, "write", "file-list-utf8"))
+    compressed = written_payload(invoke(command, "write", "file-lz4-list-utf8"))
+    footer = [[b"footer".hex(), b"\xff\0".hex()], [b"footer".hex(), ""]]
+    kinds = verify_file(command, compressed, raw, schema, batches, expected_wire, footer)
+    require(kinds == {"empty", "raw", "framed"}, "sliced List must exercise all storage kinds")
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, footer)
+
+    source, schema, batches = scalar_feather()
+    expected_wire = wire_schema(source, "file")
+    footer = footer_metadata(source)
+    raw = output(command, "file", source)
+    compressed = output(command, "file-lz4", source)
+    kinds = verify_file(command, compressed, raw, schema, batches, expected_wire, footer)
+    require("framed" in kinds, "expected the List<Float64> file to use LZ4 frames")
+    verify_repeated_index(command, source, schema, batches, expected_wire, footer)
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, footer)
+    return len(compressed), len(raw)
+
+
 def verify(target):
     with TemporaryDirectory(prefix="arrow-ipc-lz4-list-struct-") as work:
         command = build_probe(Path(work), target, name="ipc")
@@ -153,9 +256,12 @@ def verify(target):
                             wire_schema(source, "file"), footer_metadata(source))
         require(kinds == {"empty", "raw", "framed"}, "expected all three buffer storage kinds")
         require(100 * len(compressed) <= 40 * len(raw), "synthetic LZ4 size exceeds 40%")
+        scalar_compressed, scalar_raw = verify_scalar_lists(command)
     print(f"{target}: 688-byte DuckDB Stream, sliced masks, PyArrow IPC File and Feather V2 "
           f"both directions, synthetic {len(compressed)}/{len(raw)} bytes ({len(compressed) / len(raw):.2%})",
           flush=True)
+    print(f"{target}: 624-byte DuckDB List<Int64>, sliced List<Utf8>, and pinned 2048-row "
+          f"default Feather List<Float64>; {scalar_compressed}/{scalar_raw} output bytes", flush=True)
 
 
 if __name__ == "__main__":

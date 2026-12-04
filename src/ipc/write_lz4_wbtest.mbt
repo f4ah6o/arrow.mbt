@@ -232,6 +232,64 @@ test "LZ4 logical preflight counts zero-size descriptors before allocating" {
 }
 
 ///|
+test "LZ4 scalar List preflight charges the sliced child bytes hidden by a null parent" {
+  let kind : @arrow.DataType = List(@arrow.Field::new("item", Utf8))
+  let schema = @arrow.Schema::new([@arrow.Field::new("items", kind)])
+  let builder = @arrow.ArrayBuilder::new(Utf8)
+  for value in [Some("before"), Some("Z".repeat(4097)), None, Some("after")] {
+    builder.append(value.map(text => @arrow.Scalar::Text(text)))
+  }
+  let offsets = @arrow.Buffer::new(
+    b"\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00",
+  ).view()
+  let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x05").view(), 3L)
+  let list = @arrow.ArrayData::new(kind, 3L, validity~, buffers=[offsets], children=[
+    builder.finish(),
+  ]).slice(1L, 1L)
+  let batch = @arrow.RecordBatch::new(schema, [list])
+  // Parent validity and offsets followed by child validity, offsets and data.
+  let raw = 1 + 8 + 1 + 12 + 4097
+  let metadata = 104 + 16 * (2 + 5)
+  let budget = preflight_lz4_batch(batch.columns, raw, metadata)
+  assert_eq(budget.raw, raw.to_int64())
+  assert_eq(budget.padded_raw, 8L + 8L + 8L + 16L + 4104L)
+  assert_eq(budget.wire_metadata(), metadata.to_int64())
+  assert_true(
+    (Ok(preflight_lz4_batch(batch.columns, raw, metadata - 1)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 record metadata limit")),
+  )
+  let staged = write_lz4_batch(batch.columns, budget, raw - 1, 1024 * 1024)
+  assert_eq(staged.nodes, [(1L, 1L), (2L, 1L)])
+  assert_true(staged.body.bytes.length() < raw - 1)
+  let limits = { ..ReadLimits::default(), max_body_bytes: raw, }
+  let encoded = write_file_with_limits(schema, [batch], [], limits, lz4=true)
+  assert_eq(read_file(encoded, limits~).batches[0].num_rows, 1L)
+  let tighter = { ..limits, max_body_bytes: raw - 1, }
+  assert_true(
+    (Ok(write_file_with_limits(schema, [batch], [], tighter, lz4=true)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 raw body limit")),
+  )
+  assert_true(
+    (Ok(
+      write_file_with_limits(
+        schema,
+        [batch],
+        [],
+        { ..limits, max_values_per_batch: 2L, },
+        lz4=true,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer batch row or value limit")),
+  )
+}
+
+///|
 fn sliced_lz4_list_struct() -> @arrow.RecordBatch raise @arrow.ArrowError {
   let kind : @arrow.DataType = Integer(UInt8)
   let element : @arrow.DataType = Struct([
