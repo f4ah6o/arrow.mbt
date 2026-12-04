@@ -45,7 +45,9 @@ File では、フィールドごとに全バッチで辞書の値と並び順が
 `write_stream_with_dictionary_deltas` と `write_file_lz4` はネストした辞書に対して `Unsupported` を返す。
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
-`write_file_lz4(schema, batches)` は、View 以外の対応済みスカラー列と、同じスカラー型を葉に持つトップレベルの標準 `List<scalar>` および `List<Struct<…>>` 列を Feather V2 互換の IPC File に書き出す。
+`write_file_lz4(schema, batches)` は、View 以外の対応済みスカラー列を Feather V2 互換の IPC File に書き出す。
+同じスカラー型を使うトップレベルの標準 `List<scalar>`、`Struct<scalar…>`、`List<Struct<scalar…>>` 列にも対応する。
+トップレベルの Struct の直下にはスカラー型のフィールドを指定する。
 List と Struct の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
 バッファごとに LZ4 フレームと元のバイト列のうち小さい方を格納する。
 圧縮後の File と、全レコードを非圧縮で格納した場合の File は、どちらも 64 MiB まで。
@@ -69,6 +71,7 @@ python scripts/conformance.py --check
 python scripts/ipc_reader_conformance.py --check
 python scripts/duckdb_wasm_reference.py
 python scripts/ipc_writer_reference.py
+python scripts/ipc_lz4_list_struct_reference.py
 python scripts/ipc_dictionary_writer_reference.py
 python scripts/ipc_list_writer_reference.py
 python scripts/ipc_struct_writer_reference.py
@@ -79,6 +82,9 @@ python scripts/ipc_writer_roundtrip.py
 ```
 
 型付き配列の検証は、PyArrow のバッファを Core で読み取り、Builder の出力を PyArrow で検証する。
+LZ4 の Struct 検証では、PyArrow 26.0.1 が JSON から生成する 49,618 バイトの Feather を使う。
+この Feather はトップレベルの Struct と List を含む 2 バッチで構成される。
+DuckDB-Wasm のブラウザー採取データは、Int64 子配列の NULL 2 スロットの物理バイトを正規化した固定サンプルを再出力する。 [採取と正規化の手順](conformance/duckdb-wasm/README.md)
 IPC の参照ベースライン測定は、初回に固定リビジョンの Arrow 公式コーパスと MoonArrow を取得する。
 ランナーは入力の SHA-256 を照合し、4 ターゲットのケース別 JSON と Markdown を `.conformance/results/` に生成する。
 `--target wasm` のようにターゲットを指定すると、対応するケース別 JSON だけを生成する。

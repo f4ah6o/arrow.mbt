@@ -26,8 +26,8 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     name == "file-lz4-list-struct" {
     return writer_list_struct_fixture(name)
   }
-  if name == "struct" || name == "file-struct" {
-    return writer_struct_fixture(name == "file-struct")
+  if name == "struct" || name == "file-struct" || name == "file-lz4-struct" {
+    return writer_struct_fixture(name)
   }
   if name == "fixed" || name == "file-fixed" {
     return writer_fixed_fixture(name == "file-fixed")

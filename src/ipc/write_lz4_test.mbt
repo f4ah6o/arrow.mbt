@@ -29,7 +29,11 @@ test "LZ4 file writer rejects unsupported nested, dictionary and view schemas wi
     ListView(leaf),
     LargeListView(leaf),
     List(@arrow.Field::new("large list", LargeList(leaf))),
-    Struct([leaf]),
+    Struct([record]),
+    Struct([@arrow.Field::new("list", List(leaf))]),
+    Struct([@arrow.Field::new("string view", Utf8View)]),
+    Struct([@arrow.Field::new("binary view", BinaryView)]),
+    Struct([@arrow.Field::new("dictionary", Dictionary(Int8, Utf8, false))]),
     Map(
       @arrow.Field::new(
         "entries",
@@ -52,6 +56,27 @@ test "LZ4 file writer rejects unsupported nested, dictionary and view schemas wi
       is Err(Unsupported("IPC writer type")),
     )
   }
+}
+
+///|
+test "LZ4 scalar Struct distinguishes a schema-only File from a zero-row batch" {
+  let kind : @arrow.DataType = Struct([@arrow.Field::new("text", Utf8)])
+  let schema = @arrow.Schema::new([@arrow.Field::new("values", kind)])
+  let no_batches = @ipc.write_file_lz4(schema, [])
+  assert_eq(no_batches, @ipc.write_file(schema, []))
+  let empty_batch = @arrow.RecordBatch::new(schema, [
+    @arrow.ArrayData::new(kind, 0L, children=[
+      @arrow.ArrayBuilder::new(Utf8).finish(),
+    ]),
+  ])
+  let bytes = @ipc.write_file_lz4(schema, [empty_batch])
+  let reader = @ipc.FileReader::new(@arrow.Buffer::new(bytes).view())
+  assert_true(reader.schema == schema)
+  assert_eq(reader.num_batches(), 1)
+  let batch = reader.get_batch(0)
+  assert_eq(batch.num_rows, 0L)
+  assert_eq(batch.columns[0].children[0].length, 0L)
+  batch.validate_full()
 }
 
 ///|
