@@ -247,6 +247,21 @@ PyArrow の File Reader で、空ファイルとゼロ行を含む複数バッ�
 ネスト辞書を含む Stream では、辞書フレームとレコードフレームのメタデータ、パディング込みのボディ、EOS を含む総バイト数をバッファ確保前に検査する。
 メッセージ上限は、スキーマ、辞書の初回定義と置換、全レコードを合算する。
 
+## ARROW-030 の View Writer
+
+非圧縮の IPC V5 File と Stream は、トップレベルの BinaryView と Utf8View を型タグ 23 と 24 で書き出す。
+各バッチの `variadicBufferCounts` には、スキーマの深さ優先順で View 列ごとの個数を記録する。
+長い値がある列は 1、インライン値と NULL だけの列やゼロ行バッチの View 列は 0 とし、View 列がないバッチではフィールドを省略する。
+
+各 View の妥当性ビットと 16 バイトの記述子は、選択範囲を先頭にそろえて書き出す。
+13 バイト以上の値は、記述子に先頭 4 バイト、バッファ番号 0、および列のペイロード内のオフセットを記録し、選択した範囲だけを行順にコピーする。
+同じ範囲を選ぶ複数行も出力する回数分を計上する。
+NULL の記述子、インライン値の余白、妥当性ビットの末尾、および 8 バイト境界へのパディングはゼロで埋める。
+本文を作る前に、全列のパディング済み本文とレコードメタデータを共通のバッチ予算で検査し、Utf8View には既存の UTF-8 検証を適用する。
+
+`scripts/ipc_view_writer_reference.py` は、PyArrow が生成した File と Stream を製品 Reader と Writer に通し、両形式への出力を PyArrow の値検証とバイト単位のレイアウト検証で照合する。
+`--external-dir` に `view-file.arrow` と `view-stream.arrow` を含むディレクトリを指定すると、外部生成の IPC も同じ検証に通せる。
+
 ## ARROW-007 の固定幅型 Writer
 
 Float16/32/64、Decimal32/64/128/256、Date、Time、Timestamp、Duration、Interval、FixedSizeBinary を同じ File・Stream Writer に追加した。

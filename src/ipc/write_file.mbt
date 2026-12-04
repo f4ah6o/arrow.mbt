@@ -142,8 +142,8 @@ fn WireBytes::finish_file(
 
 ///|
 /// Encodes an IPC V5 File (Feather V2) with LZ4 frame compression per buffer.
-/// Supports the top-level scalar types of `write_file` and standard List
-/// of Struct columns whose members are those scalar types. Nonempty buffers
+/// Supports the top-level scalar types of `write_file` except BinaryView and
+/// Utf8View, and standard List of Struct with supported scalar members. Nonempty buffers
 /// are stored raw when a frame would not make them smaller.
 /// Both the encoded File and its equivalent uncompressed File are limited
 /// to 64 MiB. Staged compression buffers are bounded together with the bytes

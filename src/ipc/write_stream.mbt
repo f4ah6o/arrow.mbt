@@ -3,6 +3,7 @@ priv struct WriteBatch {
   body : WireBytes
   nodes : Array[(Int64, Int64)]
   buffers : Array[(Int64, Int64)]
+  variadic_counts : Array[Int64]
 }
 
 ///|
@@ -167,6 +168,7 @@ fn WriteBatch::column(
     }
     Binary | Utf8 => self.variable(column, 4)
     LargeBinary | LargeUtf8 => self.variable(column, 8)
+    BinaryView | Utf8View => self.view_column(column)
     List(_) | Map(_, _) => {
       // Offsets are child-logical positions, even for slots hidden by a null parent.
       let (first, length) = list_child_range(column)
@@ -197,7 +199,13 @@ fn WireBytes::write_record_batch(
   rows : Int64,
   lz4~ : Bool = false,
 ) -> Int32 raise @arrow.ArrowError {
-  let table = if lz4 { self.table([8, 4, 4, 4]) } else { self.table([8, 4, 4]) }
+  let table = if lz4 {
+    self.table([8, 4, 4, 4])
+  } else if !batch.variadic_counts.is_empty() {
+    self.table([8, 4, 4, 0, 4])
+  } else {
+    self.table([8, 4, 4])
+  }
   self.put(table.slots[0], 8, rows)
   let nodes = self.vector(batch.nodes.length(), 16, 8)
   self.link(table.slots[1], nodes)
@@ -218,6 +226,12 @@ fn WireBytes::write_record_batch(
   if lz4 {
     let compression = self.table([]) // BodyCompression defaults to LZ4_FRAME and BUFFER.
     self.link(table.slots[3], compression.pos)
+  } else if !batch.variadic_counts.is_empty() {
+    let counts = self.vector(batch.variadic_counts.length(), 8, 8)
+    self.link(table.slots[4], counts)
+    for index, count in batch.variadic_counts {
+      self.put(counts + 4 + 8 * index, 8, count)
+    }
   }
   table.pos
 }
@@ -276,6 +290,7 @@ fn WireBytes::write_batch_frame(
   body_limit~ : Int32 = output.limit,
   lz4_budget? : Lz4BatchBudget,
   preflighted~ : Bool = false,
+  validate_batch? : @arrow.RecordBatch,
 ) -> WrittenBlock raise @arrow.ArrowError {
   let available = output.limit - output.bytes.length()
   let available_body = body_limit.min(available)
@@ -285,7 +300,10 @@ fn WireBytes::write_batch_frame(
     .iter()
     .any(column => {
       match column.data_type {
-        List({ data_type: Struct(_), .. }) | Map(_, _) => true
+        BinaryView
+        | Utf8View
+        | List({ data_type: Struct(_), .. })
+        | Map(_, _) => true
         Struct(members) =>
           members.iter().any(child => child.data_type is List(_))
         _ => false
@@ -297,10 +315,18 @@ fn WireBytes::write_batch_frame(
   } else {
     available_body
   }
+  if validate_batch is Some(batch) {
+    batch.validate_full()
+  }
   let data = if lz4_budget is Some(budget) {
     write_lz4_batch(columns, budget, available_body, available)
   } else {
-    let data = { body: WireBytes::new(body_limit), nodes: [], buffers: [], }
+    let data = {
+      body: WireBytes::new(body_limit),
+      nodes: [],
+      buffers: [],
+      variadic_counts: [],
+    }
     for column in columns {
       data.column(column)
     }
@@ -538,12 +564,15 @@ fn WireBytes::write_batches(
   }
   let byte_limit = limits.max_body_bytes.to_int64()
   let mut copy_bytes_left = byte_limit
+  let has_views = schema.fields
+    .iter()
+    .any(field => field.data_type is (BinaryView | Utf8View))
   for batch in batches {
     check_writer_batch(
       batch,
       schema,
       limits,
-      validate_values=!nested_dictionaries,
+      validate_values=!nested_dictionaries && !has_views,
     )
     let pending = if nested_dictionaries {
       let pending = output.preflight_stream_dictionary_batch(
@@ -603,6 +632,11 @@ fn WireBytes::write_batches(
         limits,
         body_limit~,
         preflighted=nested_dictionaries,
+        validate_batch?=if has_views && !nested_dictionaries {
+          Some(batch)
+        } else {
+          None
+        },
       ),
     )
   }
@@ -626,7 +660,7 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 ///|
 /// Encodes non-compressed IPC V5 Stream bytes from ordered record batches.
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
-/// excluding BinaryView and Utf8View. Top-level standard List and Struct may
+/// including top-level BinaryView and Utf8View. Top-level standard List and Struct may
 /// contain scalar leaves, including List of scalar Struct and Struct with
 /// scalar or standard List-of-scalar members.
 /// Top-level Map columns use Utf8 keys and these same scalar value types.

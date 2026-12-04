@@ -260,6 +260,9 @@ fn WireBytes::write_field(
     List(_) => 12L
     Struct(_) => 13L
     Map(_, _) => 17L
+    // The nested and LZ4 schema checks use write_type_tag, which excludes Views.
+    BinaryView => 23L
+    Utf8View => 24L
     _ => write_type_tag(kind)
   }
   let item = self.table([
