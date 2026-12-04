@@ -484,3 +484,74 @@ test "ARROW-022 raw compression body limit excludes raw padding" {
   }
   assert_true(r is Err(LimitExceeded("IPC writer LZ4 raw body limit")))
 }
+
+///|
+test "LZ4 top-level Struct charges hidden physical data against the decoded body limit" {
+  let kind : @arrow.DataType = Struct([
+    @arrow.Field::new("text", Utf8, nullable=false),
+  ])
+  let schema = @arrow.Schema::new([@arrow.Field::new("values", kind)])
+  let builder = @arrow.ArrayBuilder::new(Utf8)
+  let hidden = "Z".repeat(4097)
+  for value in ["skip", "before", hidden, "日本語", "after"] {
+    builder.append(Some(@arrow.Scalar::Text(value)))
+  }
+  let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x0d").view(), 4L)
+  let column = @arrow.ArrayData::new(kind, 4L, validity~, children=[
+    builder.finish().slice(1L, 4L),
+  ]).slice(1L, 2L)
+  let batch = @arrow.RecordBatch::new(schema, [column])
+  // Parent bitmap, three Utf8 offsets, and both selected strings' bytes.
+  let raw = 1 + 12 + 4097 + 9
+  let limits = {
+    ..ReadLimits::default(),
+    max_body_bytes: raw,
+    max_rows: 2L,
+    max_values_per_batch: 4L,
+    max_fields: 2,
+    max_depth: 2,
+  }
+  let encoded = write_file_with_limits(schema, [batch], [], limits, lz4=true)
+  assert_true(encoded.length() < raw - 1)
+  let reader = FileReader::new(@arrow.Buffer::new(encoded).view(), limits~)
+  let decoded = reader.get_batch(0).columns[0]
+  assert_true(decoded.is_physically_null(0L))
+  let strings = @arrow.StringArray::new(decoded.children[0])
+  assert_eq(strings.get(0L), Some(hidden))
+  assert_eq(strings.get(1L), Some("日本語"))
+  let tighter = { ..limits, max_body_bytes: raw - 1, }
+  let restricted = FileReader::new(
+    @arrow.Buffer::new(encoded).view(),
+    limits=tighter,
+  )
+  assert_true(
+    (Ok(restricted.get_batch(0)) catch { error => Err(error) })
+    is Err(LimitExceeded("IPC decompressed body size")),
+  )
+  assert_true(
+    (Ok(write_file_with_limits(schema, [batch], [], tighter, lz4=true)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 raw body limit")),
+  )
+  for restricted in [{ ..limits, max_fields: 1, }, { ..limits, max_depth: 1, }] {
+    assert_true(
+      (Ok(write_file_with_limits(schema, [], [], restricted, lz4=true)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded("IPC writer field or depth limit")),
+    )
+  }
+  for
+    restricted in [
+      { ..limits, max_rows: 1L, },
+      { ..limits, max_values_per_batch: 3L, },
+    ] {
+    assert_true(
+      (Ok(write_file_with_limits(schema, [batch], [], restricted, lz4=true)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded("IPC writer batch row or value limit")),
+    )
+  }
+}

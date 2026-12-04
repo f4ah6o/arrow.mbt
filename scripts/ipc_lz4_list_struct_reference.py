@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate LZ4 File and Feather V2 for standard Lists of scalars and Structs."""
+"""Gate LZ4 File and Feather V2 for standard Lists and scalar Structs."""
 
 import argparse
 import hashlib
@@ -18,7 +18,8 @@ from duckdb_wasm_reference import load_payload
 from ipc_list_struct_writer_reference import duckdb_fixture, pyarrow_fixture
 from ipc_lz4_file_reference import compare_buffers, output, record_bodies, require
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
-from ipc_struct_writer_reference import expected_layout, verify_output
+from ipc_struct_writer_reference import duckdb_fixture as duckdb_struct_fixture
+from ipc_struct_writer_reference import expected_layout, pyarrow_fixture as sliced_struct, verify_output
 from typed_array_reference import build_probe
 
 
@@ -216,6 +217,95 @@ def verify_scalar_lists(command):
     return len(compressed), len(raw)
 
 
+def struct_feather():
+    # Reproduce the pinned JSON producer with a Struct and a List sibling.
+    def row(index):
+        device = None if index % 109 == 0 else {
+            "code": f"D{index % 16:02d}",
+            "offset": None if index % 11 == 0 else -(index % 31),
+            "crew": index % 32,
+        }
+        if index % 101 == 0:
+            readings = None
+        elif index % 107 == 0:
+            readings = []
+        else:
+            readings = [None if j == 5 and index % 3 == 0 else float(index % 8)
+                        for j in range(40)]
+        return {"event_id": index + 2**53, "device": device, "readings": readings}
+
+    rows = [row(i) for i in range(2048)]
+    lines = b"".join((json.dumps(value, separators=(",", ":")) + "\n").encode() for value in rows)
+    table = arrow_json.read_json(io.BytesIO(lines))
+    schema = pa.schema([
+        pa.field("event_id", pa.int64()),
+        pa.field("device", pa.struct([
+            pa.field("code", pa.string()), pa.field("offset", pa.int64()), pa.field("crew", pa.int64()),
+        ])),
+        pa.field("readings", pa.list_(pa.float64())),
+    ])
+    require(table.schema.equals(schema, check_metadata=True), "Struct JSON schema differs")
+    table.validate(full=True)
+    require(table.to_pylist() == rows, "Struct JSON values differ")
+    default = io.BytesIO()
+    lz4 = io.BytesIO()
+    feather.write_feather(table, default, chunksize=1024)
+    feather.write_feather(table, lz4, chunksize=1024, compression="lz4")
+    source = default.getvalue()
+    require(source == lz4.getvalue() and len(source) == 49618 and hashlib.sha256(source).hexdigest() ==
+            "c16e8817a182647c75c88b8f548671244c553c20a53383c86b213318659377fe",
+            "default Feather differs from the pinned Struct producer")
+    batches = table.to_batches(max_chunksize=1024)
+    with pa.ipc.open_file(source) as reader:
+        require(reader.num_record_batches == len(batches) == 2, "expected two Struct Feather batches")
+        for index, batch in enumerate(batches):
+            actual = reader.get_batch(index)
+            actual.validate(full=True)
+            require(actual.equals(batch, check_metadata=True), "source Struct Feather batch differs")
+    require_frames(source)
+    check_nodes(source, batches)
+    return source, schema, batches
+
+
+def verify_scalar_structs(command):
+    # The capture helper canonicalized the two Int64 null slots in this Stream.
+    stream, schema, batches = duckdb_struct_fixture()
+    raw = output(command, "stream-to-file", stream)
+    compressed = output(command, "stream-to-file-lz4", stream)
+    expected_wire = wire_schema(stream, "stream")
+    verify_file(command, compressed, raw, schema, batches, expected_wire, [])
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, [])
+
+    # Construct the sliced array inside the probe to retain independent parent
+    # and child offsets. The Python fixture supplies the expected selected bytes.
+    schema, batches = sliced_struct()
+    source = make_file(schema, batches)
+    expected_wire = wire_schema(source, "file")
+    raw = written_payload(invoke(command, "write", "file-struct"))
+    compressed = written_payload(invoke(command, "write", "file-lz4-struct"))
+    verify_file(command, compressed, raw, schema, batches, expected_wire, [])
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, [])
+
+    # The PyArrow variant also carries ordered duplicate footer metadata.
+    footer = footer_metadata(source)
+    raw = output(command, "file", source)
+    compressed = output(command, "file-lz4", source)
+    verify_file(command, compressed, raw, schema, batches, expected_wire, footer)
+    verify_repeated_index(command, source, schema, batches, expected_wire, footer)
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, footer)
+
+    source, schema, batches = struct_feather()
+    expected_wire = wire_schema(source, "file")
+    footer = footer_metadata(source)
+    raw = output(command, "file", source)
+    compressed = output(command, "file-lz4", source)
+    kinds = verify_file(command, compressed, raw, schema, batches, expected_wire, footer)
+    require("framed" in kinds, "expected the Struct Feather re-export to use LZ4 frames")
+    verify_repeated_index(command, source, schema, batches, expected_wire, footer)
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, footer)
+    return len(compressed), len(raw)
+
+
 def verify(target):
     with TemporaryDirectory(prefix="arrow-ipc-lz4-list-struct-") as work:
         command = build_probe(Path(work), target, name="ipc")
@@ -257,11 +347,14 @@ def verify(target):
         require(kinds == {"empty", "raw", "framed"}, "expected all three buffer storage kinds")
         require(100 * len(compressed) <= 40 * len(raw), "synthetic LZ4 size exceeds 40%")
         scalar_compressed, scalar_raw = verify_scalar_lists(command)
+        struct_compressed, struct_raw = verify_scalar_structs(command)
     print(f"{target}: 688-byte DuckDB Stream, sliced masks, PyArrow IPC File and Feather V2 "
           f"both directions, synthetic {len(compressed)}/{len(raw)} bytes ({len(compressed) / len(raw):.2%})",
           flush=True)
     print(f"{target}: 624-byte DuckDB List<Int64>, sliced List<Utf8>, and pinned 2048-row "
           f"default Feather List<Float64>; {scalar_compressed}/{scalar_raw} output bytes", flush=True)
+    print(f"{target}: canonicalized 744-byte DuckDB Struct, sliced scalar Struct, and pinned "
+          f"49,618-byte Struct + List Feather; {struct_compressed}/{struct_raw} output bytes", flush=True)
 
 
 if __name__ == "__main__":
