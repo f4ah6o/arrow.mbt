@@ -360,6 +360,36 @@ def nested_dictionary_snapshot(array):
     }
 
 
+def verify_nested_file_delta(command, payload, batches, ids, delta_frames):
+    verify_messages(payload, "file", ids, 5, dictionaries_before_batches=delta_frames)
+    final = [nested_dictionary_snapshot(column)[0]["values"] for column in batches[-1].columns]
+    assert [len(values) for values in final] == ([10, 6] if len(ids) == 2 else [10])
+    snapshots = []
+    for batch in batches:
+        leaves = [nested_dictionary_snapshot(column)[0] for column in batch.columns]
+        snapshots.append([[{**leaf, "values": values}]
+                          for leaf, values in zip(leaves, final, strict=True)])
+    with pa.ipc.open_file(payload) as reader:
+        assert reader.schema.equals(batches[0].schema, check_metadata=True)
+        assert reader.num_record_batches == len(batches)
+        for index, batch in enumerate(batches):
+            actual = reader.get_batch(index)
+            actual.validate(full=True)
+            assert actual.to_pylist() == batch.to_pylist()
+            assert [nested_dictionary_snapshot(column) for column in actual.columns] == snapshots[index]
+
+    expected = reference(payload, "file", column_reader=column_model, field_reader=field_model)
+    assert invoke(command, "read-dictionaries", "file", payload) == {
+        "kind": "ok", "data": expected, "dictionaries": snapshots,
+    }
+    order = [4, 3, 2, 1, 0, 4, 0]
+    assert invoke(command, "read-dictionaries", "file-indexed", payload) == {
+        "kind": "ok",
+        "data": {**expected, "batches": [expected["batches"][index] for index in order]},
+        "dictionaries": [snapshots[index] for index in order],
+    }
+
+
 def verify_nested_deltas(command, target):
     for with_struct in (False, True):
         batches = nested_delta_batches(with_struct)
@@ -387,16 +417,15 @@ def verify_nested_deltas(command, target):
                 raise ValueError(f"{target}: nested dictionary types, indices, or snapshots differ ({result.get('kind')})")
 
         file = encode(schema, batches, "file", options=delta_options)
-        verify_messages(file, "file", ids, 5, dictionaries_before_batches=delta_frames)
-        result = invoke(command, "read-dictionaries", "file", file)
-        if result != {"kind": "unsupported", "stage": "decode", "reason": "IPC dictionary delta"}:
-            raise ValueError(f"unexpected nested File dictionary delta result: {result}")
+        verify_nested_file_delta(command, file, batches, ids, delta_frames)
         for route in ("stream", "stream-deltas"):
             result = invoke(command, "roundtrip", route, delta)
             if result != {"kind": "unsupported", "stage": "roundtrip", "reason": "IPC writer type"}:
                 raise ValueError(f"unexpected nested dictionary Writer result: {result}")
         print(f"{target}: PyArrow nested Stream with {len(ids)} dictionary ID(s), "
               f"5 batches, {len(ids) * 4} delta frames, full {len(full)} B, delta {len(delta)} B", flush=True)
+        print(f"{target}: PyArrow nested File with {len(ids)} dictionary ID(s), "
+              f"5 batches, {len(ids) * 4} delta frames, {len(file)} B, full and indexed reads", flush=True)
 
 
 def verify_rejections(command):

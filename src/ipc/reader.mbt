@@ -235,7 +235,7 @@ pub fn FileReader::new(
         limits,
         dictionary_copy_bytes_left,
         "IPC File dictionary delta copy limit",
-        allow_nested=false,
+        allow_nested=true,
       )
     } else {
       dictionary_batch(frame, layout, dictionaries, limits, false)
