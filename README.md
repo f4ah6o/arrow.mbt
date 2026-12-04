@@ -36,11 +36,17 @@ Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間
 12 バイト以下の値は 16 バイトの記述子に格納し、それより長い値は選択した行のデータだけを列ごとに 1 個のバッファに詰め直す。
 ネストした View、辞書の値としての View、LZ4 Writer の View は未対応。 [View Writer の設計](ARCHITECTURE.md#arrow-030-の-view-writer)
 トップレベルの Utf8 辞書列は、8・16・32・64 ビットの符号付き・符号なしインデックス、null、順序フラグを保持する。
-`write_stream` はトップレベルの辞書の値や並び順が変わると、そのバッチの直前に同じ辞書 ID で辞書全体を出力する。
+`write_stream` はトップレベルの Utf8 辞書の値や並び順が変わると、そのバッチの直前に同じ辞書 ID で辞書全体を出力する。
 `write_stream_with_dictionary_deltas(schema, batches)` を使うと、既存の辞書の末尾に値が追加された場合に差分だけを書き出せる。
 差分の適用に必要な累積コピー量が既定の Reader の上限を超える場合や、辞書の途中の値や順序が変わった場合は、辞書全体を出力する。
 `write_stream_with_dictionary_deltas` はスキーマにトップレベルの BinaryView または Utf8View があると、バッチがなくても `Unsupported` を返す。
 File では、フィールドごとに全バッチで辞書の値と並び順が一致している必要がある。
+非圧縮の `write_file` と `write_stream` は、トップレベルの符号付き Int64 辞書にも対応する。
+8・16・32・64 ビットの符号付き・符号なしインデックス、順序フラグ、Int64 の全範囲を保持する。
+各 ID の辞書は全バッチで値・順序・validity が一致する場合に一度だけ書き出す。
+インデックスの NULL と辞書エントリーの NULL は別々に保持し、NULL の下にある辞書値のバイトは安定性の比較から除く。
+スキーマだけの場合は辞書ブロックを出力せず、ゼロ行バッチが参照する辞書は出力と比較の対象に含める。
+ネストした Int64 辞書、符号なし UInt64 値の辞書、LZ4 Writer と辞書差分 Writer での Int64 辞書は未対応。
 非圧縮の `write_file` と `write_stream` は、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーに Utf8 辞書を持てる。
 ネストした辞書は全バッチで論理値と順序が一致している必要がある。
 空の List、NULL の親、ゼロ行バッチでも、その列に付属する辞書を安定性の比較に含める。
@@ -109,6 +115,9 @@ Map の `keys_sorted` と entries、key、value のフィールド定義を保�
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
+Int64 辞書では、PyArrow 26.0.1 で再生成して SHA-256 を照合した 16,384 行・4 バッチの File と Stream を使う。
+4 ターゲットそれぞれで File と Stream の全4経路を検証し、辞書フレームが ID ごとに一つであること、型と値が一致すること、出力が PyArrow の非辞書出力の 55% 以下であることを確認する。
+コーパスを使わずに Int64 Writer と Utf8 の回帰を確認するには `python scripts/ipc_dictionary_writer_reference.py --int64-writer-only` を実行する。
 同じ検証で、PyArrow が出力したトップレベルの Utf8 辞書の差分を両 Reader が読み取ることを確認する。
 標準の `List<Dictionary<Int16, Utf8>>` を含む 5 バッチの Stream では、辞書全体の置換と差分追記の両方を生成し、Stream Reader の型、インデックス、バッチごとの辞書を確認する。
 同じ入力を IPC File として生成し、File Reader の一括読み取りとバッチ番号による反復・逆順読み取りで、各バッチが同じ最終辞書を参照することを確認する。

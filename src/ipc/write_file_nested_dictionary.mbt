@@ -22,10 +22,11 @@ fn write_file_preflighted(
   let output = WireBytes::new(output_limit)
   output.append(b"ARROW1\x00\x00"[:])
   let file_end = 8 + 10 // EOS and trailer.
-  let fixed_size_list = has_writer_fixed_size_list(schema)
-  let reserved_suffix = if fixed_size_list { Some(file_end) } else { None }
+  let bound_metadata = has_writer_fixed_size_list(schema) ||
+    has_int64_writer_dictionaries(schema)
+  let reserved_suffix = if bound_metadata { Some(file_end) } else { None }
   output.write_schema_frame(schema, limits, nested_ids~, reserved_suffix?)
-  let footer = if fixed_size_list {
+  let footer = if bound_metadata {
     output.bounded_metadata(
       limits.max_metadata_bytes,
       file_end,

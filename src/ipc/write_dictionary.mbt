@@ -12,6 +12,13 @@ fn has_nested_writer_dictionaries(schema : @arrow.Schema) -> Bool {
 }
 
 ///|
+fn has_int64_writer_dictionaries(schema : @arrow.Schema) -> Bool {
+  schema.fields
+  .iter()
+  .any(field => field.data_type is Dictionary(_, Integer(Int64), _))
+}
+
+///|
 priv struct WriterDictionaryField {
   id : Int64
   column : Int32
@@ -42,7 +49,7 @@ fn writer_dictionary_fields(
   let mut next_id = schema.fields.length().to_int64()
   for column, field in schema.fields {
     match field.data_type {
-      Dictionary(_, Utf8, _) =>
+      Dictionary(_, (Utf8 | Integer(Int64)), _) =>
         fields.push({ id: column.to_int64(), column, leaf_index: None, })
       List({ data_type: Struct(members), .. }) => {
         let ids = Map([])
@@ -96,7 +103,7 @@ fn WireBytes::preflight_stream_dictionary_batch(
     if writer_dictionary_changed(
         active.get(field.id),
         values,
-        field.leaf_index is None,
+        field.leaf_index is None && values.data_type is Utf8,
       ) {
       if pending.length().to_int64() >= messages_left {
         raise @arrow.LimitExceeded("IPC writer message limit")

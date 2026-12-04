@@ -8,6 +8,7 @@ import struct
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from arrow_reference import PYARROW_VERSION, reference, type_descriptor
 from conformance import (
@@ -234,6 +235,8 @@ def verify_replacements(command):
                         [(0, None), (2, None)], [(2, None)],
                     ])
     verify_readback(output, "stream", schema, batches)
+    if hashlib.sha256(output).hexdigest() != "7a7c7f90a7347d0e5131f1f638c15121e34fe0d3ac5e55e545b16297f840f4c2":
+        raise ValueError("ordinary Utf8 replacement Writer bytes changed")
     delta = written_payload(invoke(command, "roundtrip", "stream-deltas", payload))
     verify_messages(delta, "stream", [0, 2], len(batches),
                     dictionaries_before_batches=[
@@ -241,6 +244,8 @@ def verify_replacements(command):
                         [(0, None), (2, None)], [(2, 3)],
                     ])
     verify_readback(delta, "stream", schema, batches)
+    if hashlib.sha256(delta).hexdigest() != "06be7570406aea5ff77930b7883b3a54de52398235e966fc5ac3270bfead2af7":
+        raise ValueError("opt-in Utf8 replacement Writer bytes changed")
 
     for changed in (batches[1], batch(a, extended, [0, None, 1]), batch(a, empty, [])):
         payload = encode(schema, [batches[0], changed], "stream")
@@ -289,6 +294,8 @@ def verify_deltas(command, target):
         raise ValueError("changed opt-in dictionary wire schema metadata")
     if len(delta) * 2 >= len(output):
         raise ValueError("expected the delta stream to be less than half the default size")
+    if hashlib.sha256(delta).hexdigest() != "98f9a9a4774e7d8f0a2aa1e5f74cc1ce0378e3ddc79672258f4189bae7ebc7ca":
+        raise ValueError("opt-in Utf8 delta Writer bytes changed")
     print(f"{target}: PyArrow source {len(payload)} B, MoonBit default {len(output)} B, "
           f"MoonBit opt-in {len(delta)} B", flush=True)
 
@@ -505,11 +512,126 @@ def verify_int64_deltas(command, target, external=None):
           "and full replacements match PyArrow", flush=True)
 
 
+INT64_WRITER_INPUTS = {
+    "stream": (68544, "4983cdbaf65cca15ed6d87e3b39aea597bba9f85f55c9b6d3c82b7ae9b91e6c4"),
+    "file": (68858, "d11db91ea438acbb87fd9d7bc8253b0ac5bb42317e1184df9111061d74c93b9a"),
+}
+
+
+def verify_int64_writer(command, target, output_dir=None):
+    codes = [-(2**63), -(2**53 + 1), -14, 0, 42, 2**53 + 1, 2**63 - 1]
+    plain = pa.array([None if i % 97 == 0 else codes[i % len(codes)] for i in range(16384)],
+                     type=pa.int64())
+    encoded = pc.dictionary_encode(plain)
+    assert encoded.type == pa.dictionary(pa.int32(), pa.int64())
+    assert encoded.dictionary_decode().equals(plain)
+
+    def batches(column):
+        return pa.table({"category_id": column}).to_batches(max_chunksize=4096)
+
+    source = batches(encoded)
+    schema = source[0].schema
+    assert [batch.num_rows for batch in source] == [4096] * 4
+    plain_batches = batches(plain)
+    plain_sizes = {fmt: len(encode(plain_batches[0].schema, plain_batches, fmt)) for fmt in READERS}
+    for input_format, pinned in INT64_WRITER_INPUTS.items():
+        payload = encode(schema, source, input_format)
+        if (len(payload), hashlib.sha256(payload).hexdigest()) != pinned:
+            raise ValueError(f"regenerated PyArrow Int64 {input_format} differs from the pinned input")
+        verify_messages(payload, input_format, [0], len(source))
+        verify_readback(payload, input_format, schema, source)
+        for output_format in READERS:
+            route = input_format if input_format == output_format else f"{input_format}-to-{output_format}"
+            output = written_payload(invoke(command, "roundtrip", route, payload))
+            verify_messages(output, output_format, [0], len(source))
+            verify_readback(output, output_format, schema, source)
+            if wire_schema(output, output_format) != wire_schema(payload, input_format):
+                raise ValueError("changed Int64 dictionary wire schema metadata")
+            if output_format == "file":
+                data = reference(payload, input_format, column_reader=column_model, field_reader=field_model)
+                order = [3, 2, 1, 0, 3, 0]
+                snapshots = [[nested_dictionary_snapshot(column) for column in batch.columns] for batch in source]
+                assert invoke(command, "read-dictionaries", "file-indexed", output) == {
+                    "kind": "ok",
+                    "data": {**data, "batches": [data["batches"][i] for i in order]},
+                    "dictionaries": [snapshots[i] for i in order],
+                }
+            plain_size = plain_sizes[output_format]
+            if 100 * len(output) > 55 * plain_size:
+                raise ValueError(f"{route}: {len(output)} B exceeds 55% of PyArrow plain {plain_size} B")
+            if output_dir is not None:
+                suffix = "arrow" if output_format == "file" else "arrows"
+                (output_dir / f"{target}-{route}.{suffix}").write_bytes(output)
+            print(f"{target} {route}: 16384 rows, 4 batches, one full dictionary; "
+                  f"{len(output)} / {plain_size} B ({len(output) / plain_size:.2%})", flush=True)
+
+    verify_int64_writer_edges(command)
+
+
+def verify_int64_writer_edges(command):
+    values = [-(2**63), None, 2**53 + 1, 2**63 - 1]
+    index_types = INDEX_TYPES[1:]  # All eight signed and unsigned index types.
+    columns = []
+    for i, dtype in enumerate(index_types):
+        categories = values + list(range(252)) if dtype == pa.uint8() else values
+        indices = [3, None, 1, 255 if dtype == pa.uint8() else 2, 0]
+        columns.append(pa.DictionaryArray.from_arrays(
+            pa.array(indices, type=dtype), pa.array(categories, type=pa.int64()), ordered=i % 2 == 0,
+        ))
+    text = pa.array(["a", None, "", "a", "b"]).dictionary_encode()
+    raw = pa.array([2**64 - 1, 2**63, None, 2**53 + 1, 0], type=pa.uint64())
+    batch = pa.record_batch([*columns, raw, text], names=["code"] * len(columns) + ["raw", "text"])
+    schema = batch.schema
+    ids = [*range(len(columns)), len(columns) + 1]
+    for batches in ([], [batch.slice(1, 0), batch.slice(1, 4), batch.slice(0, 2)]):
+        payload = encode(schema, batches, "stream")
+        for output_format, route in (("file", "stream-to-file"), ("stream", "stream")):
+            output = written_payload(invoke(command, "roundtrip", route, payload))
+            verify_messages(output, output_format, ids, len(batches))
+            verify_readback(output, output_format, schema, batches)
+        for route in ("stream-deltas", "stream-to-file-lz4"):
+            result = invoke(command, "roundtrip", route, payload)
+            assert (result.get("kind"), result.get("stage")) == ("unsupported", "roundtrip"), result
+
+    # In a mixed Stream the Utf8 ID can still be replaced independently.
+    new_text = pa.array(["c", None, "", "c", "d"]).dictionary_encode()
+    update = pa.record_batch([*columns, raw, new_text], schema=schema)
+    output = written_payload(invoke(command, "roundtrip", "stream", encode(schema, [batch, update], "stream")))
+    verify_messages(output, "stream", ids, 2, dictionaries_before_batches=[
+        [(dictionary_id, None) for dictionary_id in ids], [(ids[-1], None)],
+    ])
+    verify_readback(output, "stream", schema, [batch, update])
+
+    for position in (0, len(columns) - 1):
+        original = columns[position]
+        changes = ([values[3], *values[1:3], values[0]], [*values, 17],
+                   [*values[:2], 2**53, values[3]], [values[0], 0, *values[2:]])
+        for changed in changes:
+            update = list(batch.columns)
+            update[position] = pa.DictionaryArray.from_arrays(
+                original.indices, pa.array(changed, type=pa.int64()), ordered=original.type.ordered,
+            )
+            # Even the dictionary referenced by a zero-row batch must stay stable.
+            changed_batch = pa.record_batch(update, schema=schema).slice(0, 0)
+            payload = encode(schema, [batch, changed_batch], "stream")
+            for route in ("stream", "stream-to-file"):
+                assert invoke(command, "roundtrip", route, payload) == {
+                    "kind": "unsupported", "stage": "roundtrip",
+                    "reason": "IPC writer requires stable dictionaries across batches",
+                }
+
+
 def verify_rejections(command):
-    arrays = [pa.array([1, 2]).dictionary_encode(),
-              pa.ListArray.from_arrays([0, 2], pa.array(["a", "a"]).dictionary_encode())]
+    arrays = [
+        (pa.array([1, 2], type=dtype).dictionary_encode(), "IPC writer requires Utf8 dictionary values")
+        for dtype in (pa.int32(), pa.uint64())
+    ]
+    arrays.extend(
+        (pa.ListArray.from_arrays([0, 2], pa.array(values).dictionary_encode()), "IPC writer type")
+        for values in (["a", "a"], [1, 2])
+    )
     for file_format in READERS:
-        for array, reason in zip(arrays, ("IPC writer requires Utf8 dictionary values", "IPC writer type"), strict=True):
+        for array, reason in arrays:
             batch = pa.record_batch([array], names=["cat"])
             payload = encode(batch.schema, [batch], file_format)
             result = invoke(command, "roundtrip", file_format, payload)
@@ -590,6 +712,7 @@ def verify(target, official_inputs):
         verify_deltas(command, target)
         verify_nested_deltas(command, target)
         verify_int64_deltas(command, target)
+        verify_int64_writer(command, target)
         verify_rejections(command)
         verify_official_unsigned(command, official_inputs)
         health_check(command)
@@ -603,12 +726,30 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, default=ROOT / ".conformance")
     parser.add_argument("--int64-only", action="store_true", help="run the focused Reader checks without the corpus")
     parser.add_argument("--int64-external", type=Path, help="also compare external PyArrow Int64 reference files")
+    parser.add_argument("--int64-writer-only", action="store_true",
+                        help="run the stable Int64 Writer and Utf8 regression checks without the corpus")
+    parser.add_argument("--int64-writer-output", type=Path, help="save the four focused Writer outputs per target")
     args = parser.parse_args()
     if pa.__version__ != PYARROW_VERSION:
         raise ValueError(f"expected PyArrow {PYARROW_VERSION}, got {pa.__version__}")
     if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
         raise ValueError(f"expected MoonBit compiler {MOONC_VERSION}")
     targets = (args.target,) if args.target else TARGETS
+    if args.int64_writer_only:
+        if args.int64_writer_output is not None:
+            args.int64_writer_output.mkdir(parents=True, exist_ok=True)
+        for target in targets:
+            with TemporaryDirectory(prefix="arrow-int64-writer-") as temp:
+                command = build_probe(Path(temp), target, name="ipc")
+                health_check(command)
+                verify_int64_writer(command, target, args.int64_writer_output)
+                verify_replacements(command)
+                verify_deltas(command, target)
+                verify_rejections(command)
+                health_check(command)
+        raise SystemExit(0)
+    if args.int64_writer_output is not None:
+        parser.error("--int64-writer-output requires --int64-writer-only")
     if args.int64_only or args.int64_external:
         for target in targets:
             with TemporaryDirectory(prefix="arrow-int64-delta-") as temp:
