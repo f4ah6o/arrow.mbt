@@ -566,6 +566,7 @@ def verify_int64_writer(command, target, output_dir=None):
                   f"{len(output)} / {plain_size} B ({len(output) / plain_size:.2%})", flush=True)
 
     verify_int64_writer_edges(command)
+    verify_nested_int64_writer_rejection(command)
 
 
 def verify_int64_writer_edges(command):
@@ -593,6 +594,13 @@ def verify_int64_writer_edges(command):
             result = invoke(command, "roundtrip", route, payload)
             assert (result.get("kind"), result.get("stage")) == ("unsupported", "roundtrip"), result
 
+    root = pa.record_batch([columns[0]], names=["category_id"])
+    for batches in ([], [root]):
+        for input_format, route in (("file", "file-lz4"), ("stream", "stream-to-file-lz4")):
+            payload = encode(root.schema, batches, input_format)
+            result = invoke(command, "roundtrip", route, payload)
+            assert (result["kind"], result.get("stage")) == ("unsupported", "roundtrip"), (route, result)
+
     # In a mixed Stream the Utf8 ID can still be replaced independently.
     new_text = pa.array(["c", None, "", "c", "d"]).dictionary_encode()
     update = pa.record_batch([*columns, raw, new_text], schema=schema)
@@ -619,6 +627,33 @@ def verify_int64_writer_edges(command):
                     "kind": "unsupported", "stage": "roundtrip",
                     "reason": "IPC writer requires stable dictionaries across batches",
                 }
+
+
+def verify_nested_int64_writer_rejection(command):
+    indices = pa.array([0, 1, None, 2, 0, 2], type=pa.int8())
+    for values in (
+        pa.array(["open", None, "closed"], type=pa.string()),
+        pa.array([-(2**63), None, 2**53 + 1], type=pa.int64()),
+    ):
+        categories = pa.DictionaryArray.from_arrays(indices, values, ordered=True)
+        entries = pa.StructArray.from_arrays([categories], names=["category"])
+        lists = pa.ListArray.from_arrays(
+            [0, 1, 4, 4, 5, 6], entries, mask=pa.array([False, False, False, True, False]),
+        ).slice(1, 3)
+        batch = pa.record_batch([lists], names=["entries"])
+        batch.validate(full=True)
+        for input_format in READERS:
+            payload = encode(batch.schema, [batch], input_format)
+            verify_messages(payload, input_format, [0], 1)
+            for output_format in READERS:
+                route = input_format if input_format == output_format else f"{input_format}-to-{output_format}"
+                result = invoke(command, "roundtrip", route, payload)
+                if values.type == pa.int64():
+                    assert (result["kind"], result.get("stage")) == ("unsupported", "roundtrip"), (route, result)
+                else:
+                    output = written_payload(result)
+                    verify_messages(output, output_format, [1], 1)
+                    verify_readback(output, output_format, batch.schema, [batch])
 
 
 def verify_rejections(command):
@@ -730,6 +765,15 @@ if __name__ == "__main__":
                         help="run the stable Int64 Writer and Utf8 regression checks without the corpus")
     parser.add_argument("--int64-writer-output", type=Path, help="save the four focused Writer outputs per target")
     args = parser.parse_args()
+    if args.int64_writer_only:
+        if args.int64_only:
+            parser.error("--int64-writer-only conflicts with --int64-only")
+        if args.int64_external is not None:
+            parser.error("--int64-writer-only conflicts with --int64-external")
+        if not __debug__:
+            parser.error("--int64-writer-only requires Python assertions; disable -O or PYTHONOPTIMIZE")
+    elif args.int64_writer_output is not None:
+        parser.error("--int64-writer-output requires --int64-writer-only")
     if pa.__version__ != PYARROW_VERSION:
         raise ValueError(f"expected PyArrow {PYARROW_VERSION}, got {pa.__version__}")
     if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
@@ -748,8 +792,6 @@ if __name__ == "__main__":
                 verify_rejections(command)
                 health_check(command)
         raise SystemExit(0)
-    if args.int64_writer_output is not None:
-        parser.error("--int64-writer-output requires --int64-writer-only")
     if args.int64_only or args.int64_external:
         for target in targets:
             with TemporaryDirectory(prefix="arrow-int64-delta-") as temp:

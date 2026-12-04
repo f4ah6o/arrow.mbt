@@ -117,3 +117,25 @@ test "opt-in Writer preserves the existing View rejection for mixed schemas" {
     ),
   )
 }
+
+///|
+test "opt-in Writer preserves the existing FixedSizeList rejection in both field orders" {
+  let category = @arrow.Field::new(
+    "category",
+    Dictionary(Int8, Integer(Int64), false),
+  )
+  let float = @arrow.Field::new("item", FloatingPoint(Single))
+  let fixed = @arrow.Field::new("vector", FixedSizeList(float, 2))
+  for
+    schema in [
+      @arrow.Schema::new([category, fixed]),
+      @arrow.Schema::new([fixed, category]),
+    ] {
+    assert_true(
+      (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.Unsupported("IPC writer type")),
+    )
+  }
+}

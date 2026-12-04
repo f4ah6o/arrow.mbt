@@ -610,15 +610,15 @@ fn WireBytes::write_batches(
       "IPC Stream dictionary delta writer does not support top-level BinaryView or Utf8View",
     )
   }
-  if emit_deltas && int64_dictionaries {
-    raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
-  }
   check_writer_schema(
     schema,
     limits,
     nested_dictionaries~,
     allow_fixed_size_list=!emit_deltas,
   )
+  if emit_deltas && int64_dictionaries {
+    raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
+  }
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_fields = if batches.is_empty() { [] } else { fields }
   let schema_and_records = 1L + batches.length().to_int64()
