@@ -150,6 +150,7 @@ fn write_lz4_batch(
     body: { bytes: Array(capacity=raw_size), limit: raw_size, },
     nodes: [],
     buffers: [],
+    variadic_counts: [],
   }
   for column in columns {
     raw.column(column)
@@ -194,7 +195,7 @@ fn write_lz4_batch(
     raw.buffers[i] = (offset.to_int64(), length.to_int64())
     body.align(8)
   }
-  { body, nodes: raw.nodes, buffers: raw.buffers, }
+  { body, nodes: raw.nodes, buffers: raw.buffers, variadic_counts: [], }
 }
 
 ///|

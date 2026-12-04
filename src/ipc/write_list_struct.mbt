@@ -1,5 +1,5 @@
 ///|
-// Preflight batches containing List<Struct>, Struct with List members, or Map
+// Preflight batches containing Views, List<Struct>, Struct with List members, or Map
 // before building the body or growing the field node and buffer vectors.
 priv struct WriteBatchBudget {
   mut body_left : Int64
@@ -11,6 +11,9 @@ fn WriteBatchBudget::buffer(
   self : WriteBatchBudget,
   size : Int64,
 ) -> Unit raise @arrow.ArrowError {
+  if size < 0L || size > self.body_left {
+    raise @arrow.LimitExceeded("IPC writer batch body or buffer limit")
+  }
   // Body buffers begin on eight-byte boundaries.
   let aligned = (size + 7L) / 8L * 8L
   self.body_left -= aligned
@@ -32,6 +35,10 @@ fn WriteBatchBudget::column(
   let length = column.length
   let kind = column.data_type
   if kind is Null {
+    return
+  }
+  if kind is (BinaryView | Utf8View) {
+    self.view_column(column)
     return
   }
   let bitmap_size = (length + 7L) / 8L
@@ -109,9 +116,17 @@ fn preflight_batch_size(
 ) -> Int64 raise @arrow.ArrowError {
   let metadata_limit = metadata_limit.to_int64()
   let body_limit = body_limit.to_int64()
+  // The counts vector adds an aligned header and one i64 per View.
+  let counts_header = if columns
+    .iter()
+    .any(column => column.data_type is (BinaryView | Utf8View)) {
+    8L
+  } else {
+    0L
+  }
   let budget = {
     body_left: body_limit,
-    metadata_left: metadata_limit - metadata_overhead,
+    metadata_left: metadata_limit - metadata_overhead - counts_header,
   }
   for column in columns {
     budget.column(column)

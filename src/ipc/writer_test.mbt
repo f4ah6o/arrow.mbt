@@ -46,7 +46,9 @@ test "stream writer distinguishes zero columns from zero rows" {
 
 ///|
 test "stream writer rejects unsupported schemas and mismatched batches" {
-  let unsupported = @arrow.Schema::new([@arrow.Field::new("view", Utf8View)])
+  let unsupported = @arrow.Schema::new([
+    @arrow.Field::new("encoded", Dictionary(Int8, Utf8View, false)),
+  ])
   let failure = try {
     ignore(@ipc.write_stream(unsupported, []))
     false

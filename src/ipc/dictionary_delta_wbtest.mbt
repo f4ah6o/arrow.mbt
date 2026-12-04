@@ -46,6 +46,7 @@ fn WireBytes::delta_test_frame(
     body: WireBytes::new(1024),
     nodes: [],
     buffers: [],
+    variadic_counts: [],
   }
   data.column(values)
   let metadata = WireBytes::new(1024)
