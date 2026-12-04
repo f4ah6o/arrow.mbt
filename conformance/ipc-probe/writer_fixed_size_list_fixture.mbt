@@ -1,0 +1,53 @@
+///|
+fn writer_fixed_size_list_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
+  let child = @arrow.Field::new("", FloatingPoint(Single), metadata=[
+    { key: b"tag", value: Some(b"first"), },
+    { key: b"tag", value: Some(b""), },
+  ])
+  let empty_child = @arrow.Field::new(
+    "要素",
+    FloatingPoint(Single),
+    nullable=false,
+  )
+  let vector : @arrow.DataType = FixedSizeList(child, 2)
+  let zero : @arrow.DataType = FixedSizeList(empty_child, 0)
+  let schema = @arrow.Schema::new(
+    [
+      @arrow.Field::new("vector", vector, metadata=[
+        { key: b"unit", value: Some(b""), },
+      ]),
+      @arrow.Field::new("zero", zero),
+    ],
+    metadata=[{ key: b"schema", value: Some(b"vector"), }],
+  )
+  let child_data = @arrow.ArrayData::new(
+    child.data_type,
+    11L,
+    offset=1L,
+    validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\xff\x0d").view(), 12L),
+    buffers=[
+      @arrow.Buffer::new(
+        b"\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x00\x80\x45\x23\xc1\x7f\x00\x00\xc0\xbf\x00\x00\x20\x40\xef\xbe\xad\xde\x00\x00\x40\x40\x00\x00\x80\x3f",
+      ).view(),
+    ],
+  )
+  let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x37").view(), 6L)
+  let batch = @arrow.RecordBatch::new(schema, [
+    @arrow.ArrayData::new(vector, 4L, offset=1L, validity~, children=[
+      child_data,
+    ]),
+    @arrow.ArrayData::new(zero, 4L, offset=1L, validity~, children=[
+      child_data.slice(0L, 0L),
+    ]),
+  ])
+  // The selected parent starts at 2 and the backing Float32 selection starts at 5.
+  let batches : ReadOnlyArray[@arrow.RecordBatch] = [
+    batch.slice(1L, 3L),
+    batch.slice(4L, 0L),
+  ]
+  if file {
+    @ipc.write_file(schema, batches)
+  } else {
+    @ipc.write_stream(schema, batches)
+  }
+}

@@ -93,6 +93,30 @@ fn list_child_range(
 }
 
 ///|
+fn has_writer_fixed_size_list(schema : @arrow.Schema) -> Bool {
+  schema.fields.iter().any(field => field.data_type is FixedSizeList(_, _))
+}
+
+///|
+fn fixed_size_list_child(
+  column : @arrow.ArrayData,
+  width : Int32,
+) -> @arrow.ArrayData raise @arrow.ArrowError {
+  let child = column.children[0]
+  let width = width.to_int64()
+  if width == 0L {
+    return child.slice(0L, 0L)
+  }
+  // Bound the parent extent before multiplication. Child positions are
+  // logical, and slice applies the child's separately validated offset.
+  let capacity = child.length / width
+  if column.offset > capacity || column.length > capacity - column.offset {
+    raise @arrow.Invalid("IPC writer FixedSizeList child extent")
+  }
+  child.slice(column.offset * width, column.length * width)
+}
+
+///|
 fn WriteBatch::offsets(
   self : WriteBatch,
   column : @arrow.ArrayData,
@@ -175,6 +199,7 @@ fn WriteBatch::column(
       ignore(self.offsets(column, 4, first))
       self.column(column.children[0].slice(first, length))
     }
+    FixedSizeList(_, width) => self.column(fixed_size_list_child(column, width))
     Struct(_) =>
       for child in column.children {
         // The parent offset is relative to each child's logical view.
@@ -478,6 +503,12 @@ fn check_writer_batch(
     }
     values_left -= rows
     match column.data_type {
+      FixedSizeList(_, width) =>
+        values_left = writer_remaining_values(
+          values_left,
+          rows,
+          width.to_int64(),
+        )
       List(_) => {
         let (_, length) = list_child_range(column)
         let element = column.children[0]
@@ -542,6 +573,7 @@ fn WireBytes::write_batches(
   emit_deltas~ : Bool = false,
   nested_dictionaries~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
+  let preflight = nested_dictionaries || has_writer_fixed_size_list(schema)
   let has_views = schema.fields
     .iter()
     .any(field => field.data_type is (BinaryView | Utf8View))
@@ -550,7 +582,12 @@ fn WireBytes::write_batches(
       "IPC Stream dictionary delta writer does not support top-level BinaryView or Utf8View",
     )
   }
-  check_writer_schema(schema, limits, nested_dictionaries~)
+  check_writer_schema(
+    schema,
+    limits,
+    nested_dictionaries~,
+    allow_fixed_size_list=!emit_deltas,
+  )
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_fields = if batches.is_empty() { [] } else { fields }
   let schema_and_records = 1L + batches.length().to_int64()
@@ -565,7 +602,7 @@ fn WireBytes::write_batches(
     [],
     capacity=dictionary_fields.length(),
   )
-  let body_limit = if emit_deltas || nested_dictionaries {
+  let body_limit = if emit_deltas || preflight {
     limits.max_body_bytes
   } else {
     output.limit
@@ -577,9 +614,9 @@ fn WireBytes::write_batches(
       batch,
       schema,
       limits,
-      validate_values=!nested_dictionaries && !has_views,
+      validate_values=!preflight && !has_views,
     )
-    let pending = if nested_dictionaries {
+    let pending = if preflight {
       let pending = output.preflight_stream_dictionary_batch(
         batch,
         dictionary_fields,
@@ -596,7 +633,7 @@ fn WireBytes::write_batches(
     for field in pending {
       let values = field.values(batch)
       let previous = active.get(field.id)
-      if !nested_dictionaries {
+      if !preflight {
         if !writer_dictionary_changed(previous, values, allow_replacement) {
           continue
         }
@@ -625,7 +662,7 @@ fn WireBytes::write_batches(
           dictionary_id=field.id,
           is_delta~,
           body_limit~,
-          preflighted=nested_dictionaries,
+          preflighted=preflight,
         ),
       )
       active[field.id] = values
@@ -636,12 +673,8 @@ fn WireBytes::write_batches(
         rows,
         limits,
         body_limit~,
-        preflighted=nested_dictionaries,
-        validate_batch?=if has_views && !nested_dictionaries {
-          Some(batch)
-        } else {
-          None
-        },
+        preflighted=preflight,
+        validate_batch?=if has_views && !preflight { Some(batch) } else { None },
       ),
     )
   }
@@ -670,6 +703,7 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// scalar or standard List-of-scalar members.
 /// Top-level Map columns use Utf8 keys and these same scalar value types.
 /// Their entries and keys must be physically non-null.
+/// Top-level FixedSizeList columns support immediate Float32 elements.
 /// Top-level Utf8 dictionary columns retain their index type and ordering.
 /// A change to a field's dictionary emits a full replacement before the
 /// dependent record batch. Direct Utf8 dictionary members of a Struct in a
@@ -694,7 +728,8 @@ pub fn write_stream(
 /// deltas. Equal dictionaries are reused. A strict logical extension emits
 /// only the appended values when the default reader can merge them within
 /// its cumulative copy budget. Other changes emit full replacements.
-/// Returns Unsupported for top-level BinaryView or Utf8View, even without batches.
+/// Returns Unsupported for top-level BinaryView, Utf8View or FixedSizeList,
+/// even without batches.
 pub fn write_stream_with_dictionary_deltas(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
@@ -718,8 +753,8 @@ fn write_stream_with_limits(
   let nested_dictionaries = !emit_deltas &&
     has_nested_writer_dictionaries(schema)
   let output = new_ipc_output(limit=output_limit)
-  // Keep the end marker within the preflight budget for nested streams.
-  let prefix = if nested_dictionaries {
+  // Keep the end marker within the preflight budget.
+  let prefix = if nested_dictionaries || has_writer_fixed_size_list(schema) {
     { ..output, limit: output_limit - 8, }
   } else {
     output

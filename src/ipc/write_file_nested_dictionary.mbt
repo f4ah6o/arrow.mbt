@@ -1,12 +1,18 @@
 ///|
-fn write_file_nested_dictionaries(
+fn write_file_preflighted(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
   metadata : ReadOnlyArray[@arrow.KeyValue],
   limits : ReadLimits,
   output_limit : Int32,
+  nested_dictionaries~ : Bool,
 ) -> Bytes raise @arrow.ArrowError {
-  check_writer_schema(schema, limits, nested_dictionaries=true)
+  check_writer_schema(
+    schema,
+    limits,
+    nested_dictionaries~,
+    allow_fixed_size_list=true,
+  )
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_count = if batches.is_empty() { 0 } else { fields.length() }
   if 1L + batches.length().to_int64() + dictionary_count.to_int64() >

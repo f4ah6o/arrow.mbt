@@ -1,6 +1,5 @@
 ///|
-// Preflight batches containing Views, List<Struct>, Struct with List members, or Map
-// before building the body or growing the field node and buffer vectors.
+// Account for body buffers and record metadata before allocating them.
 priv struct WriteBatchBudget {
   mut body_left : Int64
   mut metadata_left : Int64
@@ -45,6 +44,7 @@ fn WriteBatchBudget::column(
   let nulls = bitmap_null_count(column.validity, column.offset, length)
   self.buffer(if nulls == 0L { 0L } else { bitmap_size })
   match kind {
+    FixedSizeList(_, width) => self.column(fixed_size_list_child(column, width))
     List(_) | Map(_, _) => {
       self.buffer((length + 1L) * 4L)
       let (first, selected) = list_child_range(column)

@@ -110,9 +110,15 @@ fn write_file_with_limits(
   if lz4 {
     return write_lz4_file(schema, batches, metadata, limits, output_limit)
   }
-  if has_nested_writer_dictionaries(schema) {
-    return write_file_nested_dictionaries(
-      schema, batches, metadata, limits, output_limit,
+  let nested_dictionaries = has_nested_writer_dictionaries(schema)
+  if nested_dictionaries || has_writer_fixed_size_list(schema) {
+    return write_file_preflighted(
+      schema,
+      batches,
+      metadata,
+      limits,
+      output_limit,
+      nested_dictionaries~,
     )
   }
   let output = WireBytes::new(output_limit)
