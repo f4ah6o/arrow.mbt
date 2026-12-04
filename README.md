@@ -43,7 +43,8 @@ Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間
 File では、フィールドごとに全バッチで辞書の値と並び順が一致している必要がある。
 非圧縮の `write_file` と `write_stream` は、トップレベルの符号付き Int64 辞書にも対応する。
 8・16・32・64 ビットの符号付き・符号なしインデックス、順序フラグ、Int64 の全範囲を保持する。
-各 ID の辞書は全バッチで値・順序・validity が一致する場合に一度だけ書き出す。
+File では各 ID の辞書の値・順序・妥当性が全バッチで一致する必要があり、辞書は一度だけ書き出す。
+通常の Stream では直前の論理辞書が一致すれば再利用し、値の変更・並べ替え・末尾への追加があれば、該当バッチの直前に同じ ID で辞書全体を出力する。
 インデックスの NULL と辞書エントリーの NULL は別々に保持し、NULL の下にある辞書値のバイトは安定性の比較から除く。
 スキーマだけの場合は辞書ブロックを出力せず、ゼロ行バッチが参照する辞書は出力と比較の対象に含める。
 ネストした Int64 辞書、符号なし UInt64 値の辞書、LZ4 Writer と辞書差分 Writer での Int64 辞書は未対応。
@@ -117,7 +118,8 @@ PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC S
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
 Int64 辞書では、PyArrow 26.0.1 で再生成して SHA-256 を照合した 16,384 行・4 バッチの File と Stream を使う。
 4 ターゲットそれぞれで File と Stream の全4経路を検証し、辞書フレームが ID ごとに一つであること、型と値が一致すること、出力が PyArrow の非辞書出力の 55% 以下であることを確認する。
-コーパスを使わずに Int64 Writer と Utf8 の回帰を確認するには `python scripts/ipc_dictionary_writer_reference.py --int64-writer-only` を実行する。
+Int64 辞書置換は、PyArrow 26.0.1 で再生成して SHA-256 を照合した 5 バッチ・各 4,096 行の Stream を使い、辞書の初回定義と置換が計 4 フレームになること、およびバッチごとの辞書と物理インデックスが一致することを確認する。
+コーパスを使わずに Int64 Writer と Utf8 の回帰を確認するには `python scripts/ipc_dictionary_writer_reference.py --int64-writer-only` を実行する。 [DuckDB-Wasm での取り込み検証](conformance/duckdb-wasm/README.md)
 同じ検証で、PyArrow が出力したトップレベルの Utf8 辞書の差分を両 Reader が読み取ることを確認する。
 標準の `List<Dictionary<Int16, Utf8>>` を含む 5 バッチの Stream では、辞書全体の置換と差分追記の両方を生成し、Stream Reader の型、インデックス、バッチごとの辞書を確認する。
 同じ入力を IPC File として生成し、File Reader の一括読み取りとバッチ番号による反復・逆順読み取りで、各バッチが同じ最終辞書を参照することを確認する。

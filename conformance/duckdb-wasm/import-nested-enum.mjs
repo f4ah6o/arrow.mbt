@@ -5,10 +5,11 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 
-const [dependencies, input, ...extra] = process.argv.slice(2);
-if (!dependencies || !input || extra.length) {
-  throw new Error('usage: node import-nested-enum.mjs <npm-project> <MoonBit-stream>');
+const [dependencies, input, mode, ...extra] = process.argv.slice(2);
+if (!dependencies || !input || (mode !== undefined && mode !== '--int64-replacement') || extra.length) {
+  throw new Error('usage: node import-nested-enum.mjs <npm-project> <MoonBit-stream> [--int64-replacement]');
 }
+const int64Replacement = mode === '--int64-replacement';
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url)));
 const { producer } = provenance;
 const requireDependency = createRequire(join(resolve(dependencies), 'package.json'));
@@ -28,7 +29,8 @@ for (const [file, expected] of Object.entries(producer.asset_sha256)) {
   assets.set(file, bytes);
 }
 const payload = await readFile(input);
-assert.ok(payload.length > 8 && payload.length <= 64 * 1024, 'expected a small fixture Stream');
+const fixtureLimit = (int64Replacement ? 256 : 64) * 1024;
+assert.ok(payload.length > 8 && payload.length <= fixtureLimit, 'expected a small fixture Stream');
 assert.equal(payload.subarray(0, 4).toString('hex'), 'ffffffff');
 assert.equal(payload.subarray(-8).toString('hex'), 'ffffffff00000000');
 const bundle = await build({
@@ -36,14 +38,26 @@ const bundle = await build({
   platform: 'browser', format: 'esm', bundle: true, write: false,
 });
 
-const sql = `SELECT id, region::VARCHAR AS region,
+const sql = int64Replacement ? `
+  SELECT slice_id AS part, category_id::VARCHAR AS id, count(*)::VARCHAR AS items,
+    typeof(category_id) AS dtype
+  FROM verification GROUP BY slice_id, category_id ORDER BY slice_id, category_id NULLS LAST
+` : `SELECT id, region::VARCHAR AS region,
   cases[1].status::VARCHAR AS first_status, cases[2].status::VARCHAR AS second_status,
   cases[1].cost::VARCHAR AS first_cost, cases[2].cost::VARCHAR AS second_cost,
   array_length(cases)::VARCHAR AS n, cases IS NULL AS is_null,
   typeof(id) AS id_type, typeof(region) AS region_type, typeof(cases) AS cases_type,
   typeof(cases[1].status) AS status_type, typeof(cases[1].cost) AS cost_type
   FROM verification ORDER BY id`;
-const expected = [
+const a = [['-9223372036854775808', '1352'], ['42', '1351'], ['9007199254740993', '1351']];
+const b = [['-9007199254740993', '1351'], ['42', '1351'], ['9007199254740993', '1352']];
+const appended = [
+  ['-9007199254740993', '1013'], ['42', '1013'], ['9007199254740993', '1014'],
+  ['9223372036854775807', '1014'],
+];
+const expected = int64Replacement ? [a, b, b, appended, a].flatMap((groups, part) =>
+  [...groups, [null, '42']].map(([id, items]) => [part, id, items, 'BIGINT']),
+) : [
   [1, 'Japan', 'open', 'closed', '9007199254740993', '0', '2', false],
   [2, 'EU', null, null, null, null, '0', false],
   [3, 'US', null, null, null, null, null, true],
