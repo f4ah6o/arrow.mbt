@@ -156,3 +156,152 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     )
   }
 }
+
+///|
+test "a top-level FixedSizeList does not admit nested FixedSizeList fields" {
+  let float = @arrow.Field::new("item", FloatingPoint(Single))
+  let fixed = @arrow.Field::new("vector", FixedSizeList(float, 2))
+  let nested = @arrow.Field::new("nested_vector", FixedSizeList(float, 1))
+  let kinds : Array[@arrow.DataType] = [Struct([nested]), List(nested)]
+  for kind in kinds {
+    let schema = @arrow.Schema::new([fixed, @arrow.Field::new("nested", kind)])
+    assert_true(
+      (Ok(write_stream(schema, [])) catch { error => Err(error) })
+      is Err(@arrow.Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_file(schema, [])) catch { error => Err(error) })
+      is Err(@arrow.Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
+      is Err(@arrow.Unsupported(_)),
+    )
+  }
+}
+
+///|
+test "FixedSizeList schema scratch distinguishes output and metadata limits" {
+  let float = @arrow.Field::new("要素🙂", FloatingPoint(Single))
+  let fixed = @arrow.Field::new("vector", FixedSizeList(float, 2))
+  let fields : ReadOnlyArray[@arrow.Field] = [
+    @arrow.Field::new("id", Integer(Int64)),
+    fixed,
+  ]
+  let schema = @arrow.Schema::new(fields, metadata=[
+    { key: b"schema", value: Some(Bytes::makei(513, _ => b'S')), },
+  ])
+  let limits = ReadLimits::default()
+  for file in [true, false] {
+    fn write(
+      limits : ReadLimits,
+      output_limit : Int32,
+    ) -> Bytes raise @arrow.ArrowError {
+      if file {
+        write_file_with_limits(schema, [], [], limits, output_limit~)
+      } else {
+        write_stream_with_limits(
+          schema,
+          [],
+          limits,
+          emit_deltas=false,
+          output_limit~,
+        )
+      }
+    }
+    let baseline = write(limits, IPC_WRITE_MAX_BYTES)
+    assert_eq(write(limits, baseline.length()), baseline)
+    assert_true(
+      (Ok(write(limits, baseline.length() - 1)) catch { error => Err(error) })
+      is Err(@arrow.LimitExceeded(_)),
+    )
+    let small = if file {
+      write_file(@arrow.Schema::new(fields), []).length()
+    } else {
+      write_stream(@arrow.Schema::new(fields), []).length()
+    }
+    for cap in [32, small] {
+      assert_true(
+        (Ok(write(limits, cap)) catch { error => Err(error) })
+        is Err(@arrow.LimitExceeded("IPC writer schema output byte limit")),
+      )
+    }
+    for cap in [-2147483648, -1, 0, 7] {
+      assert_true(
+        (Ok(write(limits, cap)) catch { error => Err(error) })
+        is Err(@arrow.LimitExceeded(_)),
+      )
+    }
+    assert_true(
+      (Ok(write({ ..limits, max_metadata_bytes: small, }, IPC_WRITE_MAX_BYTES)) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.LimitExceeded("IPC writer metadata byte limit")),
+    )
+  }
+}
+
+///|
+test "FixedSizeList File footer scratch budgets footer-only metadata and the trailer" {
+  let float = @arrow.Field::new("item", FloatingPoint(Single))
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("vector", FixedSizeList(float, 2)),
+  ])
+  let metadata : ReadOnlyArray[@arrow.KeyValue] = [
+    { key: b"footer", value: Some(Bytes::makei(513, _ => b'F')), },
+  ]
+  let limits = ReadLimits::default()
+  let small = write_file(schema, []).length()
+  let baseline = write_file(schema, [], metadata~)
+  assert_eq(
+    write_file_with_limits(
+      schema,
+      [],
+      metadata,
+      limits,
+      output_limit=baseline.length(),
+    ),
+    baseline,
+  )
+  for cap in [small, baseline.length() - 1] {
+    assert_true(
+      (Ok(
+        write_file_with_limits(schema, [], metadata, limits, output_limit=cap),
+      ) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.LimitExceeded("IPC writer footer output byte limit")),
+    )
+  }
+  assert_true(
+    (Ok(
+      write_file_with_limits(schema, [], metadata, {
+        ..limits,
+        max_metadata_bytes: small,
+      }),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(@arrow.LimitExceeded("IPC writer metadata byte limit")),
+  )
+}
+
+///|
+test "bounded metadata accounts for the raw value terminator before copying" {
+  let output = WireBytes::new(23)
+  let scratch = output.bounded_metadata(100, 0, "test output limit")
+  // The aligned budget is 16. Length plus payload fits, but the terminator does not.
+  assert_true(
+    (Ok(scratch.string(b"123456789012")) catch { error => Err(error) })
+    is Err(@arrow.LimitExceeded("test output limit")),
+  )
+  assert_eq(scratch.bytes.length(), 0)
+  assert_eq(scratch.string(b"12345678901"), 0)
+  assert_eq(scratch.bytes.length(), 16)
+}

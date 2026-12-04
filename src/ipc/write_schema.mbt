@@ -104,7 +104,7 @@ fn WireBytes::write_type(
       let table = self.table([2, if timezone is Some(_) { 4 } else { 0 }])
       self.put(table.slots[0], 2, write_time_unit(unit))
       if timezone is Some(zone) {
-        let string = self.string(@utf8.encode(zone[:]))
+        let string = self.utf8_string(zone[:])
         self.link(table.slots[1], string)
       }
       table
@@ -299,7 +299,7 @@ fn WireBytes::write_field(
   ])
   self.put(item.slots[1], 1, if field.nullable { 1L } else { 0L })
   self.put(item.slots[2], 1, tag)
-  let name = self.string(@utf8.encode(field.name[:]))
+  let name = self.utf8_string(field.name[:])
   self.link(item.slots[0], name)
   let kind_table = self.write_type(kind)
   self.link(item.slots[3], kind_table.pos)

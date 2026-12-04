@@ -72,7 +72,9 @@ fn WireBytes::prepare_footer(
     0
   }
   if record_count.to_int64() * 24L + 4L > self.limit.to_int64() {
-    raise @arrow.LimitExceeded("IPC writer byte limit")
+    raise @arrow.LimitExceeded(
+      self.metadata_limit_reason.unwrap_or("IPC writer byte limit"),
+    )
   }
   let records = self.vector(record_count, 24, 8)
   self.link(footer.slots[3], records)

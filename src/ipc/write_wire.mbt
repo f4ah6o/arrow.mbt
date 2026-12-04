@@ -4,11 +4,40 @@
 priv struct WireBytes {
   bytes : Array[Byte]
   limit : Int32
+  metadata_limit_reason : String?
 }
 
 ///|
-fn WireBytes::new(limit : Int32) -> WireBytes {
-  { bytes: [], limit, }
+fn WireBytes::new(limit : Int32, metadata_limit_reason? : String) -> WireBytes {
+  { bytes: [], limit, metadata_limit_reason, }
+}
+
+///|
+fn WireBytes::bounded_metadata(
+  output : WireBytes,
+  metadata_limit : Int32,
+  reserved : Int32,
+  output_reason : String,
+) -> WireBytes raise @arrow.ArrowError {
+  let remaining = output.limit.to_int64() -
+    output.bytes.length().to_int64() -
+    reserved.to_int64()
+  if remaining < 0L {
+    raise @arrow.LimitExceeded(output_reason)
+  }
+  let metadata_reason = "IPC writer metadata byte limit"
+  if metadata_limit < 0 {
+    raise @arrow.LimitExceeded(metadata_reason)
+  }
+  // Both the schema frame's metadata and the File footer are padded to 8.
+  let wire_limit = (remaining - remaining % 8L).to_int()
+  let metadata_limit = metadata_limit - metadata_limit % 8
+  let reason = if wire_limit < metadata_limit {
+    output_reason
+  } else {
+    metadata_reason
+  }
+  WireBytes::new(wire_limit.min(metadata_limit), metadata_limit_reason=reason)
 }
 
 ///|
@@ -17,7 +46,9 @@ fn WireBytes::space(
   size : Int32,
 ) -> Unit raise @arrow.ArrowError {
   if size < 0 || size > self.limit - self.bytes.length() {
-    raise @arrow.LimitExceeded("IPC writer byte limit")
+    raise @arrow.LimitExceeded(
+      self.metadata_limit_reason.unwrap_or("IPC writer byte limit"),
+    )
   }
 }
 
@@ -158,10 +189,52 @@ fn WireBytes::string(
   self : WireBytes,
   data : Bytes,
 ) -> Int32 raise @arrow.ArrowError {
+  if self.metadata_limit_reason is Some(reason) {
+    self.check_metadata_string_space(data.length().to_int64(), reason)
+  }
   self.align(4)
   let pos = self.bytes.length()
   self.number(4, data.length().to_int64())
   self.append(data[:])
   self.number(1, 0L)
   pos
+}
+
+///|
+fn WireBytes::check_metadata_string_space(
+  self : WireBytes,
+  length : Int64,
+  reason : String,
+) -> Unit raise @arrow.ArrowError {
+  let used = self.bytes.length().to_int64()
+  let padding = (4L - used % 4L) % 4L
+  // A FlatBuffers string includes a four-byte length and a trailing NUL.
+  if used + padding + 5L + length > self.limit.to_int64() {
+    raise @arrow.LimitExceeded(reason)
+  }
+}
+
+///|
+fn WireBytes::utf8_string(
+  self : WireBytes,
+  data : StringView,
+) -> Int32 raise @arrow.ArrowError {
+  if self.metadata_limit_reason is Some(reason) {
+    self.check_metadata_string_space(data.length().to_int64(), reason)
+    let mut length = 0L
+    for char in data {
+      let code = char.to_int()
+      length += if code < 0x80 {
+        1L
+      } else if code < 0x800 {
+        2L
+      } else if code < 0x10000 {
+        3L
+      } else {
+        4L
+      }
+    }
+    self.check_metadata_string_space(length, reason)
+  }
+  self.string(@utf8.encode(data))
 }

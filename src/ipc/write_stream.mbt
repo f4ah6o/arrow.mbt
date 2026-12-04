@@ -555,8 +555,17 @@ fn WireBytes::write_schema_frame(
   schema : @arrow.Schema,
   limits : ReadLimits,
   nested_ids? : Map[Int32, Map[Int32, Int64]],
+  reserved_suffix? : Int32,
 ) -> Unit raise @arrow.ArrowError {
-  let schema_message = WireBytes::new(limits.max_metadata_bytes)
+  let schema_message = match reserved_suffix {
+    Some(suffix) =>
+      output.bounded_metadata(
+        limits.max_metadata_bytes,
+        8 + suffix, // Continuation and metadata length.
+        "IPC writer schema output byte limit",
+      )
+    None => WireBytes::new(limits.max_metadata_bytes)
+  }
   let message = schema_message.write_message(1L, 0L)
   let encoded_schema = schema_message.write_schema(schema, limits, nested_ids?)
   schema_message.link(message.slots[2], encoded_schema)
@@ -573,7 +582,8 @@ fn WireBytes::write_batches(
   emit_deltas~ : Bool = false,
   nested_dictionaries~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
-  let preflight = nested_dictionaries || has_writer_fixed_size_list(schema)
+  let fixed_size_list = has_writer_fixed_size_list(schema)
+  let preflight = nested_dictionaries || fixed_size_list
   let has_views = schema.fields
     .iter()
     .any(field => field.data_type is (BinaryView | Utf8View))
@@ -595,7 +605,9 @@ fn WireBytes::write_batches(
   if schema_and_records + dictionary_fields.length().to_int64() > message_limit {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
-  output.write_schema_frame(schema, limits, nested_ids~)
+  // The Stream prefix already excludes the end marker for preflighted writes.
+  let reserved_suffix = if fixed_size_list { Some(0) } else { None }
+  output.write_schema_frame(schema, limits, nested_ids~, reserved_suffix?)
   let dictionaries = []
   let records = []
   let active : Map[Int64, @arrow.ArrayData] = Map(
@@ -754,7 +766,9 @@ fn write_stream_with_limits(
     has_nested_writer_dictionaries(schema)
   let output = new_ipc_output(limit=output_limit)
   // Keep the end marker within the preflight budget.
-  let prefix = if nested_dictionaries || has_writer_fixed_size_list(schema) {
+  let prefix = if has_writer_fixed_size_list(schema) {
+    { ..output, limit: output_limit.max(0) - 8, }
+  } else if nested_dictionaries {
     { ..output, limit: output_limit - 8, }
   } else {
     output

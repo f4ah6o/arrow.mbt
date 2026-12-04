@@ -147,7 +147,11 @@ fn write_lz4_batch(
 
   let raw_size = budget.padded_raw.to_int()
   let raw = {
-    body: { bytes: Array(capacity=raw_size), limit: raw_size, },
+    body: {
+      bytes: Array(capacity=raw_size),
+      limit: raw_size,
+      metadata_limit_reason: None,
+    },
     nodes: [],
     buffers: [],
     variadic_counts: [],
@@ -157,7 +161,11 @@ fn write_lz4_batch(
   }
   let source = Bytes::from_array(raw.body.bytes[:])
   let wire_size = wire_bound.to_int()
-  let body : WireBytes = { bytes: Array(capacity=wire_size), limit: wire_size, }
+  let body : WireBytes = {
+    bytes: Array(capacity=wire_size),
+    limit: wire_size,
+    metadata_limit_reason: None,
+  }
   let frame = FixedArray::make(scratch.to_int(), b'\x00')
   let encoder = if scratch > 0L {
     Some(@lz4.Encoder(linked=false, checksum=false))

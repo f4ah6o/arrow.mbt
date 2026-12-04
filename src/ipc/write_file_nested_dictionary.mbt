@@ -21,8 +21,19 @@ fn write_file_preflighted(
   }
   let output = WireBytes::new(output_limit)
   output.append(b"ARROW1\x00\x00"[:])
-  output.write_schema_frame(schema, limits, nested_ids~)
-  let footer = WireBytes::new(limits.max_metadata_bytes)
+  let file_end = 8 + 10 // EOS and trailer.
+  let fixed_size_list = has_writer_fixed_size_list(schema)
+  let reserved_suffix = if fixed_size_list { Some(file_end) } else { None }
+  output.write_schema_frame(schema, limits, nested_ids~, reserved_suffix?)
+  let footer = if fixed_size_list {
+    output.bounded_metadata(
+      limits.max_metadata_bytes,
+      file_end,
+      "IPC writer footer output byte limit",
+    )
+  } else {
+    WireBytes::new(limits.max_metadata_bytes)
+  }
   let (dictionaries, records) = footer.prepare_footer(
     schema,
     dictionary_count,
@@ -31,10 +42,10 @@ fn write_file_preflighted(
     limits,
     nested_ids~,
   )
-  let suffix = 8 + footer.bytes.length() + 10 // EOS, footer, trailer
+  let suffix = file_end.to_int64() + footer.bytes.length().to_int64()
   let mut wire_left = output_limit.to_int64() -
     output.bytes.length().to_int64() -
-    suffix.to_int64()
+    suffix
   if wire_left < 0L {
     raise @arrow.LimitExceeded("IPC writer byte limit")
   }
@@ -69,7 +80,7 @@ fn write_file_preflighted(
     batch.validate_full()
   }
 
-  let prefix = { ..output, limit: output_limit - suffix, }
+  let prefix = { ..output, limit: output_limit - suffix.to_int(), }
   for index, values in snapshots {
     let block = prefix.write_batch_frame(
       [values],
