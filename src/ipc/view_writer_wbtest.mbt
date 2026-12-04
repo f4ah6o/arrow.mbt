@@ -217,3 +217,68 @@ test "View writer rejects nested Views and dictionary values of View type" {
     }
   }
 }
+
+///|
+test "dictionary delta writer rejects root Views before emitting a schema frame" {
+  let reason = "IPC Stream dictionary delta writer does not support top-level BinaryView or Utf8View"
+  for view in [@arrow.BinaryView, @arrow.Utf8View] {
+    let schema = @arrow.Schema::new([@arrow.Field::new("view", view)])
+    let result = Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+      error => Err(error)
+    }
+    assert_true(result is Err(Unsupported(actual)) && actual == reason)
+    let output = new_ipc_output()
+    let result = Ok(
+      output.write_batches(
+        schema,
+        [],
+        ReadLimits::default(),
+        allow_replacement=true,
+        emit_deltas=true,
+      ),
+    ) catch {
+      error => Err(error)
+    }
+    assert_true(result is Err(Unsupported(actual)) && actual == reason)
+    assert_eq(output.bytes.length(), 0)
+  }
+  let kind = @arrow.Dictionary(Int8, Utf8, true)
+  for view in [@arrow.BinaryView, @arrow.Utf8View] {
+    let schema = @arrow.Schema::new([
+      @arrow.Field::new("category", kind),
+      @arrow.Field::new("view", view),
+    ])
+    let dictionary = @arrow.ArrayData::new(
+      kind,
+      1L,
+      buffers=[view_test_buffer(b"\x00")],
+      dictionary=delta_test_values([Some("category value")]),
+    )
+    let value = b"a long View value"
+    let column = @arrow.ArrayData::new(view, 1L, buffers=[
+      view_test_descriptors([(value, 0, 0)]),
+      view_test_buffer(value),
+    ])
+    let batch = @arrow.RecordBatch::new(schema, [dictionary, column])
+    let result = Ok(write_stream_with_dictionary_deltas(schema, [batch])) catch {
+      error => Err(error)
+    }
+    assert_true(result is Err(Unsupported(actual)) && actual == reason)
+    for file in [false, true] {
+      let decoded = if file {
+        read_file(write_file(schema, [batch]))
+      } else {
+        read_stream(write_stream(schema, [batch]))
+      }
+      assert_eq(decoded.schema, schema)
+      let columns = decoded.batches[0].columns
+      assert_true(columns[0].buffers[0].as_bytes_view() == b"\x00"[:])
+      let values = @arrow.StringArray::new(columns[0].dictionary.unwrap())
+      assert_eq(values.get(0L), Some("category value"))
+      assert_true(
+        @arrow.BinaryArray::new(columns[1]).get(0L).unwrap().as_bytes_view() ==
+        value[:],
+      )
+    }
+  }
+}

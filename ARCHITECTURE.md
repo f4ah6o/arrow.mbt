@@ -250,6 +250,7 @@ PyArrow の File Reader で、空ファイルとゼロ行を含む複数バッ�
 ## ARROW-030 の View Writer
 
 非圧縮の IPC V5 File と Stream は、トップレベルの BinaryView と Utf8View を型タグ 23 と 24 で書き出す。
+辞書差分を有効にする `write_stream_with_dictionary_deltas` は、トップレベルに View があるスキーマをバッチの有無にかかわらず出力前に `Unsupported` とする。
 各バッチの `variadicBufferCounts` には、スキーマの深さ優先順で View 列ごとの個数を記録する。
 長い値がある列は 1、インライン値と NULL だけの列やゼロ行バッチの View 列は 0 とし、View 列がないバッチではフィールドを省略する。
 
@@ -260,6 +261,7 @@ NULL の記述子、インライン値の余白、妥当性ビットの末尾、
 本文を作る前に、全列のパディング済み本文とレコードメタデータを共通のバッチ予算で検査し、Utf8View には既存の UTF-8 検証を適用する。
 
 `scripts/ipc_view_writer_reference.py` は、PyArrow が生成した File と Stream を製品 Reader と Writer に通し、両形式への出力を PyArrow の値検証とバイト単位のレイアウト検証で照合する。
+View と同じバッチにある Int64 列は、妥当性ビットと、NULL 行の物理値を含む選択範囲のデータバッファも照合する。
 `--external-dir` に `view-file.arrow` と `view-stream.arrow` を含むディレクトリを指定すると、外部生成の IPC も同じ検証に通せる。
 
 ## ARROW-007 の固定幅型 Writer

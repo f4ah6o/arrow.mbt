@@ -542,6 +542,14 @@ fn WireBytes::write_batches(
   emit_deltas~ : Bool = false,
   nested_dictionaries~ : Bool = false,
 ) -> WrittenBlocks raise @arrow.ArrowError {
+  let has_views = schema.fields
+    .iter()
+    .any(field => field.data_type is (BinaryView | Utf8View))
+  if emit_deltas && has_views {
+    raise @arrow.Unsupported(
+      "IPC Stream dictionary delta writer does not support top-level BinaryView or Utf8View",
+    )
+  }
   check_writer_schema(schema, limits, nested_dictionaries~)
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_fields = if batches.is_empty() { [] } else { fields }
@@ -564,9 +572,6 @@ fn WireBytes::write_batches(
   }
   let byte_limit = limits.max_body_bytes.to_int64()
   let mut copy_bytes_left = byte_limit
-  let has_views = schema.fields
-    .iter()
-    .any(field => field.data_type is (BinaryView | Utf8View))
   for batch in batches {
     check_writer_batch(
       batch,
@@ -689,6 +694,7 @@ pub fn write_stream(
 /// deltas. Equal dictionaries are reused. A strict logical extension emits
 /// only the appended values when the default reader can merge them within
 /// its cumulative copy budget. Other changes emit full replacements.
+/// Returns Unsupported for top-level BinaryView or Utf8View, even without batches.
 pub fn write_stream_with_dictionary_deltas(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],

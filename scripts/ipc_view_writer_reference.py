@@ -26,13 +26,20 @@ def pyarrow_fixture():
     schema = pa.schema([
         pa.field("token", pa.binary_view(), metadata={b"field": b"\xff\0"}),
         pa.field("id", pa.int64(), nullable=False),
+        pa.field("nullable_id", pa.int64()),
         pa.field("label", pa.string_view()),
         pa.field("other", pa.binary_view()),
     ], metadata={b"fixture": b"view"})
+    # Retain a distinct physical value at the null row inside the selected slice.
+    physical_ids = pa.array([11, 21, 31, -0x0102030405060708, 51, 61], type=pa.int64())
+    nullable_ids = pa.Array.from_buffers(
+        pa.int64(), len(physical_ids), [pa.py_buffer(b"\x37"), physical_ids.buffers()[1]],
+    )
     batch = pa.record_batch([
         pa.array([b"hidden before", bytes(range(12)), b"\x00\xffabcdefghijk",
                   None, b"", b"hidden after!"], type=pa.binary_view()),
         pa.array(range(2**53 + 1, 2**53 + 7), type=pa.int64()),
+        nullable_ids,
         pa.array(["hidden before", "日本語", "", None, "日本語の検査完了", "hidden after!"],
                  type=pa.string_view()),
         pa.array([b"hidden before", None, b"\xff" * 15, b"\xf0", b"", b"hidden after!"],
@@ -63,20 +70,25 @@ def check_layout(message, batch):
     counts = []
     expected_buffers = []
     for column in batch.columns:
-        values = column.to_pylist()
-        mask = bytearray((len(values) + 7) // 8) if column.null_count else bytearray()
-        for i, value in enumerate(values):
-            if mask and value is not None:
-                mask[i // 8] |= 1 << (i % 8)
+        mask = bytearray((len(column) + 7) // 8) if column.null_count else bytearray()
+        if mask:
+            for i, valid in enumerate(column.is_valid().to_pylist()):
+                if valid:
+                    mask[i // 8] |= 1 << (i % 8)
         expected_buffers.append(bytes(mask))
         if column.type == pa.int64():
-            assert not column.null_count
-            expected_buffers.append(struct.pack(f"<{len(values)}q", *values))
+            if len(column):
+                width = column.type.byte_width
+                values_buffer = column.buffers()[1]
+                selected_values = values_buffer.slice(column.offset * width, len(column) * width)
+                expected_buffers.append(selected_values.to_pybytes())
+            else:
+                expected_buffers.append(b"")
             continue
         assert column.type in VIEW_TAGS
         descriptors = bytearray()
         selected = bytearray()
-        for value in values:
+        for value in column.to_pylist():
             if value is None:
                 descriptors.extend(bytes(16))
                 continue

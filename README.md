@@ -37,6 +37,7 @@ Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間
 `write_stream` はトップレベルの辞書の値や並び順が変わると、そのバッチの直前に同じ辞書 ID で辞書全体を出力する。
 `write_stream_with_dictionary_deltas(schema, batches)` を使うと、既存の辞書の末尾に値が追加された場合に差分だけを書き出せる。
 差分の適用に必要な累積コピー量が既定の Reader の上限を超える場合や、辞書の途中の値や順序が変わった場合は、辞書全体を出力する。
+`write_stream_with_dictionary_deltas` はスキーマにトップレベルの BinaryView または Utf8View があると、バッチがなくても `Unsupported` を返す。
 File では、フィールドごとに全バッチで辞書の値と並び順が一致している必要がある。
 非圧縮の `write_file` と `write_stream` は、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーに Utf8 辞書を持てる。
 ネストした辞書は全バッチで論理値と順序が一致している必要がある。
