@@ -53,6 +53,10 @@ SQL と出力のハッシュは [struct-list-provenance.json](struct-list-proven
 `python scripts/ipc_file_nested_dictionary_reference.py` で、両辞書とレコードの全バッファ、妥当性ビット、ゼロパディングを照合する。
 変換した非圧縮 File は PyArrow のバッチ番号による読み取りと、辞書 ID・フッター索引の検査で確認する。
 
+`vector.arrows` は、[vector.sql](vector.sql) を固定版のワーカーで実行して採取した 632 バイトの IPC Stream。
+再エンコードは行わず、SQL と出力のハッシュを [vector-provenance.json](vector-provenance.json) に記録する。
+`python scripts/ipc_fixed_size_list_writer_reference.py` で、非圧縮 File と Stream に書き戻し、`FLOAT[4]` に対応する FixedSizeList、空の子フィールド名、BIGINT の精度、Float32 の物理バイトを照合する。
+
 ## MoonBit の Stream をブラウザーに取り込む
 
 固定済みの依存ディレクトリを使い、Arrow worktree の直下で実行する。
@@ -93,6 +97,7 @@ node conformance/duckdb-wasm/capture.mjs --nested "$deps"
 node conformance/duckdb-wasm/capture.mjs --map "$deps"
 node conformance/duckdb-wasm/capture.mjs --struct-list "$deps"
 node conformance/duckdb-wasm/capture.mjs --nested-enum "$deps"
+node conformance/duckdb-wasm/capture.mjs --vector "$deps"
 ```
 
 依存ディレクトリの後に新規ファイルのパスを指定すると、照合済みのバイト列を保存する。

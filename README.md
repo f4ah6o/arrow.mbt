@@ -30,6 +30,8 @@ ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の
 
 `f4ah6o/arrow/ipc` の `write_stream(schema, batches)` と `write_file(schema, batches)` は、非圧縮の IPC V5 を各形式のバイト列として返す。
 Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間、固定幅バイナリ、Binary、Utf8 と各 large 型に対応する。
+非圧縮の File と Stream は、トップレベルの `FixedSizeList<Float32>` に対応する。幅0、空の子フィールド名、親と子の NULL を保持する。
+ネストした FixedSizeList、Float32 以外の要素、LZ4 Writer と辞書差分 Writer での FixedSizeList は未対応。
 非圧縮の File と Stream は、トップレベルの BinaryView と Utf8View に対応する。
 12 バイト以下の値は 16 バイトの記述子に格納し、それより長い値は選択した行のデータだけを列ごとに 1 個のバッファに詰め直す。
 ネストした View、辞書の値としての View、LZ4 Writer の View は未対応。 [View Writer の設計](ARCHITECTURE.md#arrow-030-の-view-writer)
@@ -78,6 +80,7 @@ python scripts/ipc_struct_writer_reference.py
 python scripts/ipc_struct_list_writer_reference.py
 python scripts/ipc_map_writer_reference.py
 python scripts/ipc_view_writer_reference.py
+python scripts/ipc_fixed_size_list_writer_reference.py
 python scripts/ipc_writer_roundtrip.py
 ```
 

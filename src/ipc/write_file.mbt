@@ -72,7 +72,9 @@ fn WireBytes::prepare_footer(
     0
   }
   if record_count.to_int64() * 24L + 4L > self.limit.to_int64() {
-    raise @arrow.LimitExceeded("IPC writer byte limit")
+    raise @arrow.LimitExceeded(
+      self.metadata_limit_reason.unwrap_or("IPC writer byte limit"),
+    )
   }
   let records = self.vector(record_count, 24, 8)
   self.link(footer.slots[3], records)
@@ -110,9 +112,15 @@ fn write_file_with_limits(
   if lz4 {
     return write_lz4_file(schema, batches, metadata, limits, output_limit)
   }
-  if has_nested_writer_dictionaries(schema) {
-    return write_file_nested_dictionaries(
-      schema, batches, metadata, limits, output_limit,
+  let nested_dictionaries = has_nested_writer_dictionaries(schema)
+  if nested_dictionaries || has_writer_fixed_size_list(schema) {
+    return write_file_preflighted(
+      schema,
+      batches,
+      metadata,
+      limits,
+      output_limit,
+      nested_dictionaries~,
     )
   }
   let output = WireBytes::new(output_limit)

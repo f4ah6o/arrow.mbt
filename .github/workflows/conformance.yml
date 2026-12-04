@@ -74,6 +74,8 @@ jobs:
         run: python scripts/ipc_struct_list_writer_reference.py --target "${{ matrix.target }}"
       - name: Validate top-level BinaryView and Utf8View IPC File and Stream round-trips
         run: python scripts/ipc_view_writer_reference.py --target "${{ matrix.target }}"
+      - name: Check FixedSizeList Float32 IPC Writer against PyArrow and DuckDB-Wasm bytes
+        run: python scripts/ipc_fixed_size_list_writer_reference.py --target "${{ matrix.target }}"
       - name: Gate pinned product IPC Writer round-trips
         id: writer-roundtrip
         run: python scripts/ipc_writer_roundtrip.py --target "${{ matrix.target }}" --output product-writer-roundtrip

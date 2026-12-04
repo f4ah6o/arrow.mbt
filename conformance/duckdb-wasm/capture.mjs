@@ -9,12 +9,13 @@ import { dirname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
 const fixtures = new Map([['--list', 'list'], ['--struct', 'struct'], ['--nested', 'nested'],
-  ['--map', 'map'], ['--struct-list', 'struct-list'], ['--nested-enum', 'nested-enum']]);
+  ['--map', 'map'], ['--struct-list', 'struct-list'], ['--nested-enum', 'nested-enum'],
+  ['--vector', 'vector']]);
 const fixtureName = fixtures.get(args[0]);
 if (fixtureName) args.shift();
 const [dependencies, output, ...extra] = args;
 if (!dependencies || dependencies.startsWith('--') || extra.length) {
-  throw new Error('usage: node capture.mjs [--list|--struct|--nested|--map|--struct-list|--nested-enum] <npm-project-directory> [new-output-file]');
+  throw new Error('usage: node capture.mjs [--list|--struct|--nested|--map|--struct-list|--nested-enum|--vector] <npm-project-directory> [new-output-file]');
 }
 
 const provenance = JSON.parse(await readFile(new URL('./provenance.json', import.meta.url), 'utf8'));

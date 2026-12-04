@@ -104,7 +104,7 @@ fn WireBytes::write_type(
       let table = self.table([2, if timezone is Some(_) { 4 } else { 0 }])
       self.put(table.slots[0], 2, write_time_unit(unit))
       if timezone is Some(zone) {
-        let string = self.string(@utf8.encode(zone[:]))
+        let string = self.utf8_string(zone[:])
         self.link(table.slots[1], string)
       }
       table
@@ -119,7 +119,7 @@ fn WireBytes::write_type(
       self.put(table.slots[0], 2, code)
       table
     }
-    FixedSizeBinary(width) => {
+    FixedSizeBinary(width) | FixedSizeList(_, width) => {
       let table = self.table([4])
       self.put(table.slots[0], 4, width.to_int64())
       table
@@ -167,6 +167,7 @@ fn check_writer_schema(
   schema : @arrow.Schema,
   limits : ReadLimits,
   nested_dictionaries~ : Bool = false,
+  allow_fixed_size_list~ : Bool = false,
 ) -> Unit raise @arrow.ArrowError {
   let mut fields_left = limits.max_fields
   for field in schema.fields {
@@ -175,6 +176,13 @@ fn check_writer_schema(
     }
     fields_left -= 1
     match field.data_type {
+      FixedSizeList(child, _) => {
+        if !allow_fixed_size_list || !(child.data_type is FloatingPoint(Single)) {
+          raise @arrow.Unsupported("IPC writer type")
+        }
+        field.data_type.validate()
+        fields_left -= writer_field_count(1, 2, fields_left, limits)
+      }
       List(element) => {
         fields_left -= writer_field_count(1, 2, fields_left, limits)
         match element.data_type {
@@ -259,12 +267,15 @@ fn WireBytes::write_field(
   let tag = match kind {
     List(_) => 12L
     Struct(_) => 13L
+    FixedSizeList(_, _) => 16L
     Map(_, _) => 17L
     // The nested and LZ4 schema checks use write_type_tag, which excludes Views.
     BinaryView => 23L
     Utf8View => 24L
     _ => write_type_tag(kind)
   }
+  let has_children = kind
+    is (List(_) | Struct(_) | FixedSizeList(_, _) | Map(_, _))
   let item = self.table([
     4,
     1,
@@ -275,7 +286,7 @@ fn WireBytes::write_field(
     } else {
       0
     },
-    if kind is (List(_) | Struct(_) | Map(_, _)) {
+    if has_children {
       4
     } else {
       0
@@ -288,7 +299,7 @@ fn WireBytes::write_field(
   ])
   self.put(item.slots[1], 1, if field.nullable { 1L } else { 0L })
   self.put(item.slots[2], 1, tag)
-  let name = self.string(@utf8.encode(field.name[:]))
+  let name = self.utf8_string(field.name[:])
   self.link(item.slots[0], name)
   let kind_table = self.write_type(kind)
   self.link(item.slots[3], kind_table.pos)
@@ -300,7 +311,7 @@ fn WireBytes::write_field(
     self.link(encoding.slots[1], index_type.pos)
     self.put(encoding.slots[2], 1, if ordered { 1L } else { 0L })
   }
-  if kind is (List(_) | Struct(_) | Map(_, _)) {
+  if has_children {
     let fields = kind.children()
     let children = self.vector(fields.length(), 4, 4)
     self.link(item.slots[5], children)
