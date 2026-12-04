@@ -12,6 +12,9 @@ fn writer_column(
 
 ///|
 fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
+  if name == "file-list-utf8" || name == "file-lz4-list-utf8" {
+    return writer_list_utf8_fixture(name == "file-lz4-list-utf8")
+  }
   if name == "struct-list" || name == "file-struct-list" {
     return writer_struct_list_fixture(name == "file-struct-list")
   }
@@ -186,6 +189,53 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     ])
   } else {
     @ipc.write_stream(schema, batches)
+  }
+}
+
+///|
+fn writer_list_utf8_fixture(lz4 : Bool) -> Bytes raise @arrow.ArrowError {
+  let kind : @arrow.DataType = List(
+    @arrow.Field::new("item", Utf8, metadata=[
+      { key: b"leaf", value: Some(b"\xff\x00"), },
+    ]),
+  )
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("items", kind, metadata=[
+      { key: b"parent", value: Some(b"list"), },
+    ]),
+  ], metadata=[{ key: b"schema", value: Some(b""), }])
+  let child = writer_column(Utf8, [
+    Some(Text("discard before child")),
+    Some(Text("discard before list")),
+    Some(Text("日本語")),
+    None,
+    Some(Text("hidden list ".repeat(20))),
+    Some(Text("another hidden")),
+    Some(Text("")),
+    Some(Text("tail")),
+    Some(Text("discard after")),
+  ]).slice(1L, 8L)
+  let offsets = @arrow.Buffer::new(
+    b"\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00\x05\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00",
+  ).view()
+  let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x3b").view(), 6L)
+  let batch = @arrow.RecordBatch::new(schema, [
+    @arrow.ArrayData::new(kind, 6L, validity~, buffers=[offsets], children=[
+      child,
+    ]),
+  ])
+  let batches : ReadOnlyArray[@arrow.RecordBatch] = [
+    batch.slice(1L, 4L),
+    batch.slice(3L, 0L),
+  ]
+  let metadata : ReadOnlyArray[@arrow.KeyValue] = [
+    { key: b"footer", value: Some(b"\xff\x00"), },
+    { key: b"footer", value: Some(b""), },
+  ]
+  if lz4 {
+    @ipc.write_file_lz4(schema, batches, metadata~)
+  } else {
+    @ipc.write_file(schema, batches, metadata~)
   }
 }
 

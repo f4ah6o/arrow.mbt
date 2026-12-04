@@ -1,9 +1,12 @@
 ///|
 fn roundtrip_response(input : Bytes, format : String) -> Json {
   let input_file = format == "file" ||
+    format == "file-repeat" ||
     format == "file-lz4" ||
     format == "file-to-stream"
-  let output_file = format == "file" || format == "stream-to-file"
+  let output_file = format == "file" ||
+    format == "file-repeat" ||
+    format == "stream-to-file"
   let decoded = Ok(
     if input_file {
       let reader = @ipc.FileReader::new(@arrow.Buffer::new(input).view())
@@ -11,9 +14,17 @@ fn roundtrip_response(input : Bytes, format : String) -> Json {
       let reversed = Array::makei(count, index => {
         reader.get_batch(count - 1 - index)
       })
-      let batches = ReadOnlyArray::makei(count, index => {
-        reversed[count - 1 - index]
-      })
+      let batches = if format == "file-repeat" {
+        ReadOnlyArray::makei(2 * count, index => {
+          if index < count {
+            reversed[index]
+          } else {
+            reader.get_batch(index - count)
+          }
+        })
+      } else {
+        ReadOnlyArray::makei(count, index => reversed[count - 1 - index])
+      }
       (reader.schema, batches, reader.metadata)
     } else {
       let stream = @ipc.read_stream(input)
