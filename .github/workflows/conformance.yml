@@ -87,6 +87,12 @@ jobs:
           if-no-files-found: error
       - name: Read a pinned DuckDB-Wasm IPC Stream
         run: python scripts/duckdb_wasm_reference.py --target "${{ matrix.target }}"
+      - name: Validate archived dev124 DuckDB-Wasm IPC Streams offline
+        if: matrix.target == 'native'
+        run: python scripts/duckdb_wasm_dev124_reference.py
+      - name: Test dev124 capture and import comparisons offline
+        if: matrix.target == 'js'
+        run: node --test conformance/duckdb-wasm/dev124/browser.test.mjs
       - name: Measure the product IPC Reader
         run: python scripts/ipc_reader_conformance.py --target "${{ matrix.target }}" --output product-ipc-results
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

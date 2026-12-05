@@ -1,0 +1,1 @@
+{"name":"arrow-dev124-proof","private":true,"dependencies":{"@duckdb/duckdb-wasm":"1.33.1-dev124.0","esbuild":"0.25.3","playwright":"1.65.2"}}
