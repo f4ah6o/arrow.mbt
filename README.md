@@ -48,6 +48,9 @@ File では各 ID の辞書の値・順序・妥当性が全バッチで一致�
 インデックスの NULL と辞書エントリーの NULL は別々に保持し、NULL の下にある辞書値のバイトは安定性の比較から除く。
 スキーマだけの場合は辞書ブロックを出力せず、ゼロ行バッチが参照する辞書は出力と比較の対象に含める。
 ネストした Int64 辞書、符号なし UInt64 値の辞書、LZ4 Writer と辞書差分 Writer での Int64 辞書は未対応。
+DuckDB-Wasm `1.33.1-dev124.0` のブラウザー版で `insertArrowFromIPCStream` に渡す場合は、`write_stream(schema, batches)` で非圧縮の IPC Stream を作る。
+トップレベルの符号付き Int64 辞書が変わる場合は、この API が出力する全量置換を使う。 [合成入力での互換表と再現手順](conformance/duckdb-wasm/README.md#dev124-の双方向互換性)
+
 非圧縮の `write_file` と `write_stream` は、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーに Utf8 辞書を持てる。
 ネストした辞書は全バッチで論理値と順序が一致している必要がある。
 空の List、NULL の親、ゼロ行バッチでも、その列に付属する辞書を安定性の比較に含める。

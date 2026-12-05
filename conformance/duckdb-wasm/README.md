@@ -115,3 +115,77 @@ node conformance/duckdb-wasm/capture.mjs --vector "$deps"
 依存ディレクトリの後に新規ファイルのパスを指定すると、照合済みのバイト列を保存する。
 `--nested`、`--map`、`--struct-list`、`--nested-enum` は Chromium を起動し直して 2 回採取し、両方の生バイト列を照合する。
 CI は収録済みの IPC Stream を使い、検証時に DuckDB-Wasm や Chromium を必要としない。
+
+## dev124 の双方向互換性
+
+以下は合成データで、DuckDB-Wasm `1.33.1-dev124.0` の Chromium ベースワーカーと
+`insertArrowFromIPCStream` を使った結果。DuckDB エンジンは `v2.0.1`。
+Arrow.mbt の Reader と PyArrow `26.0.1` は、保存した同じ Stream のスキーマ、バッチ、行順、値を照合する。
+Arrow.mbt の native probe は全 8 ケースの各バッチで `validate_full()` を実行する。
+
+下流の `f4ah6o/duckdb.mbt` #109 で DuckDB-Wasm が `1.33.1-dev124.0` に更新された。
+同リポジトリの #102 では `@playwright/test` が `1.64.1` から `1.65.1` に更新された。
+Chromium `159.0.8154.6` は Arrow 側の観測版と一致し、Arrow のハーネスは Playwright `1.65.2` に固定している。
+
+| IPC Stream | Arrow.mbt native / PyArrow で読める | DuckDB-Wasm dev124 で直接取り込める |
+|---|---|---|
+| `runQuery` の通常スカラー、nullable List、`FixedSizeList<Float32,4>` | 3 ケースとも可 | 採取のみ |
+| トップレベルの符号付き Int64 辞書の全量置換 | 可 | 可。512 行から得た集計結果 480 行が一致 |
+| トップレベルの符号付き Int64 辞書の差分 | 可 | 取り込み時に `Dictionary concatenation is not yet supported` |
+| 非圧縮の対照 | 可 | 可。256 行が一致 |
+| LZ4_FRAME 圧縮 | 可 | 取り込み時に圧縮型 `1` の未対応エラー |
+| ZSTD 圧縮 | 可 | 取り込み時に圧縮型 `2` の未対応エラー |
+
+このブラウザー API に渡す Stream は、`write_stream(schema, batches)` で非圧縮にする。
+トップレベルの符号付き Int64 辞書が変わると、この API は該当バッチの直前に辞書全体を出力する。
+
+[dev124 のマニフェスト](dev124/manifest.json) に npm integrity、配布アセット 3 個、SQL、
+入力と保存済み参照行のハッシュを記録した。ブラウザーとビルドツールの版も同じファイルに固定している。
+採取した 608 バイトの通常スカラーは `dev124/ordinary.arrows` に生バイトのまま収録した。
+dev115 との差はオフセット 592 と 595 にあり、どちらも 3 行目の NULL `observed_at` に属する。
+dev124 の再採取では、妥当性バイト 568 が 3 行目の NULL を示すことを確認し、値領域 `[592,600)` 以外を全バイト照合する。
+List の 624 バイトと FixedSizeList の 632 バイトには、dev115 と一致した既存ファイルを使う。
+
+`full.arrows`、`delta.arrows` と `dictionary-rows.json` は、2026-12-04 の Int64 辞書検証で
+PyArrow 26.0.1 から作成した合成入力と参照行をそのまま収録した。
+各 Stream は 8 バッチ 512 行で、2 バッチ目以降の差分には 16 個ずつ値を追加している。
+非圧縮対照と圧縮 2 種は、2026-12-05 の dev124 ホスト検証で PyArrow 26.0.1 が生成した同じ 256 行を使う。
+ID は `9007199254740993 + i`。ラベルは `i` が 23 の倍数なら NULL、次に 19 の倍数なら空文字、それ以外は `日本語-` の 64 回繰り返し。
+オフラインの照合は辞書のバッチ順と全値、圧縮コーデックと実際に圧縮された 4 バッファのフレーム識別子も検査する。
+
+CI は収録済みの入力を使う。MoonBit の依存関係と PyArrow 26.0.1 が準備済みの checkout では、次のコマンドで照合できる。
+
+```sh
+python scripts/duckdb_wasm_dev124_reference.py
+node --test conformance/duckdb-wasm/dev124/browser.test.mjs
+```
+
+Python コマンドに `--pyarrow-only` を付けると、MoonBit をビルドせずに保存済みデータを検査できる。
+
+native probe は IPC を最大 32,768 バイトずつの 16 進文字列引数で受け取る。
+最大の `full.arrows` はこの文字列だけで 543,840 バイト、`plain.arrows` は 302,688 バイトを使う。
+ホストの `getconf ARG_MAX` で示される上限に、これらの文字列、実行ファイル名とモード・形式の引数、
+継承環境、各文字列の終端 NUL、および OS が計上するオーバーヘッドを含めて収まる必要がある。
+256 KiB の上限では不足する。検証に使った Linux ホストの上限は 2,097,152 バイトだった。
+起動時に `E2BIG` が返った場合は、対象ケースとモードを表示して終了する。
+
+### dev124 のブラウザー再採取と直接取り込み
+
+Node.js と npm、および Chromium `159.0.8154.6` の実行ファイルを使う。
+リポジトリ直下から次のコマンドを実行する。ロックファイルを使って依存を一時ディレクトリに配置する。
+`chromium` には使用する実行ファイルの絶対パスを指定する。
+
+```sh
+deps=$(mktemp -d)
+cp conformance/duckdb-wasm/dev124/package.json \
+  conformance/duckdb-wasm/dev124/package-lock.json "$deps/"
+npm ci --prefix "$deps" --ignore-scripts --no-audit --no-fund
+
+chromium=/absolute/path/to/chromium
+node conformance/duckdb-wasm/dev124/browser.mjs capture "$deps" "$chromium"
+node conformance/duckdb-wasm/dev124/browser.mjs import "$deps" "$chromium"
+```
+
+`capture` の末尾に既存の出力ディレクトリを指定すると、照合した生バイトを新規ファイルに保存する。
+`import` はケースごとに新しいブラウザーコンテキストとワーカーを起動し、SHA-256 照合済みの入力を直接渡す。
+起動、バージョン確認、入力受信、SQL 実行の失敗やタイムアウトはテストを失敗させる。

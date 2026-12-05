@@ -1,0 +1,79 @@
+{
+  "format": "stream",
+  "pyarrow": "26.0.1",
+  "producer": {
+    "name": "@duckdb/duckdb-wasm",
+    "version": "1.33.1-dev124.0",
+    "integrity": "sha512-emdnMQFX+VmuAGA2qb1DbWv6PD4W3v6kzu64UuFIlEcY6z7i0pJwy1AQAfBflnxctagB0TAZsUz/nnjT5dFmTA==",
+    "resolved": "https://registry.npmjs.org/@duckdb/duckdb-wasm/-/duckdb-wasm-1.33.1-dev124.0.tgz",
+    "assets": {
+      "duckdb-browser.mjs": "c9350f8884d0941713f6e747d485dcec851a804d06be3dcce8c28fda632e3371",
+      "duckdb-browser-base.worker.js": "e7d044df869a7f30f0511eab223396262d0234dc72d3944e4787ae6a73130c40",
+      "duckdb-base.wasm": "2acaf8b433bf3adf623c88df96844c8577b1ed3c8556809e766670cba978d144"
+    },
+    "duckdb_version": "v2.0.1",
+    "chromium": "159.0.8154.6",
+    "playwright": "1.65.2",
+    "esbuild": "0.25.3"
+  },
+  "captures": {
+    "ordinary": {
+      "sql": "../query.sql",
+      "sql_sha256": "3f6e8a53c4f10f5372dd7d804d4baf4faf2492ccfa2bc5fd1974fcd2e6be81fd",
+      "file": "ordinary.arrows",
+      "bytes": 608,
+      "sha256": "15fac8ab9f39437a5442b39db3c18168b23694691b18b90cf71aa1f212ca332d"
+    },
+    "list": {
+      "sql": "../list.sql",
+      "sql_sha256": "451012b6716ea3e14feb07c14c8d8c5278c131c992ade9fe40a2ec65b12214e8",
+      "file": "../list.arrows",
+      "bytes": 624,
+      "sha256": "ccfb9da3eae919d6c49b29b657119fb583f6ea60d17884d92dd1ea0ca38db350"
+    },
+    "vector": {
+      "sql": "../vector.sql",
+      "sql_sha256": "513a6d7a4e1fa6bf83b0a59bbd6ed69cb9291de9c182f904c29258a4e2e1248f",
+      "file": "../vector.arrows",
+      "bytes": 632,
+      "sha256": "f68e7ed021c5b53703c519fe7427e58b5181f6a56d92aeb91ebc8fdbad6a1d66"
+    }
+  },
+  "imports": {
+    "full": {
+      "bytes": 271920,
+      "sha256": "7f77df077128e03dfa55f7ee30e0732d02940f0e575cf9d3fa7e9f74905157de",
+      "file": "full.arrows",
+      "matched_rows": 480
+    },
+    "delta": {
+      "bytes": 39912,
+      "sha256": "b5654fc8aac1e3d5eb6999bc565ebccc83dc3d4cd94b09cbbc63ff762ce285b5",
+      "file": "delta.arrows",
+      "insert_error": "Error: {\"exception_type\":\"Invalid Input\",\"exception_message\":\"Failed to create table 'verification': arrow_scan: get_next failed(): IOException: {\\\"exception_type\\\":\\\"IO\\\",\\\"exception_message\\\":\\\"ArrowIpcDecoderDecodeDictionaryFromShared( decoder.get(), shared.get(), NANOARROW_VALIDATION_LEVEL_FULL, dictionaries->get(), &error) failed with errno 138: Dictionary concatenation is not yet supported\\\"}\"}"
+    },
+    "plain": {
+      "bytes": 151344,
+      "sha256": "b8af6f004a1b4e6cd59785b34cecf631b960843212c42e84d0d0b86ac693af26",
+      "file": "plain.arrows",
+      "matched_rows": 256
+    },
+    "lz4": {
+      "bytes": 3176,
+      "sha256": "912b79e0b431a51fa6041cb3fcda05b8acee50abc5c99a0078787e37a31a549f",
+      "file": "lz4.arrows",
+      "insert_error": "Error: {\"exception_type\":\"Invalid Input\",\"exception_message\":\"Failed to create table 'verification': arrow_scan: get_next failed(): IOException: {\\\"exception_type\\\":\\\"IO\\\",\\\"exception_message\\\":\\\"ArrowIpcDecoderDecodeArrayFromSharedWithDictionaries( decoder.get(), shared.get(), projected_fields[i], dictionaries->get(), array->children[i], NANOARROW_VALIDATION_LEVEL_FULL, &error) failed with errno 138: Compression type with value 1 not supported by this build of nanoarrow\\\"}\"}"
+    },
+    "zstd": {
+      "bytes": 1424,
+      "sha256": "95f171547911cf6175234d6e8b21c735bc262bece81808cf19b074c8b04a1473",
+      "file": "zstd.arrows",
+      "insert_error": "Error: {\"exception_type\":\"Invalid Input\",\"exception_message\":\"Failed to create table 'verification': arrow_scan: get_next failed(): IOException: {\\\"exception_type\\\":\\\"IO\\\",\\\"exception_message\\\":\\\"ArrowIpcDecoderDecodeArrayFromSharedWithDictionaries( decoder.get(), shared.get(), projected_fields[i], dictionaries->get(), array->children[i], NANOARROW_VALIDATION_LEVEL_FULL, &error) failed with errno 138: Compression type with value 2 not supported by this build of nanoarrow\\\"}\"}"
+    }
+  },
+  "dictionary_rows": {
+    "file": "dictionary-rows.json",
+    "bytes": 29872,
+    "sha256": "8ee19d9e9c777a3976047cc1a72ecb6eff643d37dfd51b66730374fc395d7398"
+  }
+}
