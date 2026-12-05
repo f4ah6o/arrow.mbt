@@ -135,7 +135,7 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
       ),
       false,
     ),
-    Dictionary(UInt8, Utf8, false),
+    Dictionary(UInt8, Integer(Int64), false),
     Utf8View,
     BinaryView,
   ]

@@ -627,7 +627,9 @@ fn WireBytes::write_batches(
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
   // The Stream prefix already excludes the end marker for preflighted writes.
-  let reserved_suffix = if fixed_size_list || int64_dictionaries {
+  let reserved_suffix = if fixed_size_list ||
+    int64_dictionaries ||
+    (nested_dictionaries && has_list_element_writer_dictionaries(schema)) {
     Some(0)
   } else {
     None
@@ -745,9 +747,10 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// Top-level Utf8 and signed Int64 dictionary columns retain their index type
 /// and ordering. Logically equal dictionaries are reused. A change emits a
 /// full replacement before the dependent record batch, including an append.
-/// Direct Utf8 dictionary members of a Struct in a top-level standard List
-/// must retain their logical dictionary values and order across all batches,
-/// including batches with no selected Struct rows.
+/// Utf8 dictionaries used as elements of a top-level standard List or as
+/// direct members of its Struct elements must retain their logical dictionary
+/// values and order across all batches, including batches with no selected
+/// child slots.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
@@ -794,7 +797,8 @@ fn write_stream_with_limits(
   let output = new_ipc_output(limit=output_limit)
   // Keep the end marker within the preflight budget.
   let prefix = if has_writer_fixed_size_list(schema) ||
-    has_int64_writer_dictionaries(schema) {
+    has_int64_writer_dictionaries(schema) ||
+    (nested_dictionaries && has_list_element_writer_dictionaries(schema)) {
     { ..output, limit: output_limit.max(0) - 8, }
   } else if nested_dictionaries {
     { ..output, limit: output_limit - 8, }

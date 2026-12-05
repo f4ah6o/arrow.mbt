@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from arrow_reference import PYARROW_VERSION, reference, type_descriptor
 from conformance import (
@@ -148,6 +149,117 @@ def index_bytes(indices):
     return memoryview(indices.buffers()[1]).cast("B")[
         indices.offset * width:(indices.offset + len(indices)) * width
     ]
+
+
+def parquet_list_dictionary_batches(rows, batch_size, *, row_group_size=None):
+    table = pa.table({"tags": pa.array(rows, type=pa.list_(pa.string()))})
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink, row_group_size=row_group_size)
+    parquet = pq.ParquetFile(sink.getvalue(), read_dictionary=["tags.list.element"])
+    return list(parquet.iter_batches(batch_size=batch_size))
+
+
+def verify_list_dictionary_output(payload, file_format, schema, batches, ids):
+    verify_messages(payload, file_format, ids, len(batches))
+    with READERS[file_format](payload) as reader:
+        assert reader.schema.equals(schema, check_metadata=True)
+        if file_format == "file":
+            assert reader.num_record_batches == len(batches)
+            order = range(len(batches) - 1, -1, -1)
+            actual = [reader.get_batch(index) for index in order]
+            batches = [batches[index] for index in order]
+        else:
+            actual = list(reader)
+        for batch, expected in zip(actual, batches, strict=True):
+            batch.validate(full=True)
+            assert batch.num_rows == expected.num_rows
+            for column, source in zip(batch.columns, expected.columns, strict=True):
+                assert column.to_pylist() == source.to_pylist()
+                assert column.type == source.type
+                if isinstance(source, pa.ListArray):
+                    offsets = source.offsets.to_pylist()
+                    first, last = offsets[0], offsets[-1]
+                    assert column.offsets.to_pylist() == [offset - first for offset in offsets]
+                    assert column.is_null().equals(source.is_null())
+                    source = source.values.slice(first, last - first)
+                    column = column.values
+                assert column.indices.equals(source.indices)
+                assert index_bytes(column.indices) == index_bytes(source.indices)
+                assert column.dictionary.equals(source.dictionary)
+
+
+def verify_list_dictionary_writer(command, target):
+    rows = [["web", "etl"], [], None, ["web", None], ["etl", "web"]]
+    batches = parquet_list_dictionary_batches(rows, 3)
+    schema = batches[0].schema
+    assert schema == pa.schema([("tags", pa.list_(pa.field(
+        "element", pa.dictionary(pa.int32(), pa.string()),
+    )))])
+    assert [batch.num_rows for batch in batches] == [3, 2]
+    assert [row for batch in batches for row in batch.column(0).to_pylist()] == rows
+    assert [batch.column(0).values.dictionary.to_pylist() for batch in batches] == [
+        ["web", "etl"], ["web", "etl"],
+    ]
+    pinned = {
+        "file": (1194, "3a81105ca9ab5c382c9de9b804767768eb198f37f81158f9342ba35a33abdc78"),
+        "stream": (880, "50541d6efbb3f79a1a5b4214183e0a006515eeb31319c68097074500570aa4a7"),
+    }
+    # Place a top-level dictionary at ordinal 1, which is the List element's
+    # ID in the single-column case. Its dictionary and index layout differ.
+    mixed = []
+    for batch in [batches[0].slice(1, 0), *batches]:
+        top = pa.DictionaryArray.from_arrays(
+            pa.array([0, None, 0][:batch.num_rows], type=pa.int16()), pa.array(["top"]),
+            ordered=True,
+        )
+        mixed.append(batch.append_column("top", top))
+
+    outputs = []
+    for input_format, (size, digest) in pinned.items():
+        payload = encode(schema, batches, input_format)
+        assert (len(payload), hashlib.sha256(payload).hexdigest()) == (size, digest)
+        cases = (
+            (payload, schema, batches, [1]),
+            (encode(schema, [], input_format), schema, [], [1]),
+            (encode(mixed[0].schema, mixed, input_format), mixed[0].schema, mixed, [2, 1]),
+        )
+        for output_format in READERS:
+            route = input_format if input_format == output_format else f"{input_format}-to-{output_format}"
+            for index, (source, case_schema, expected, ids) in enumerate(cases):
+                result = invoke(command, "roundtrip", route, source)
+                output = written_payload(result)
+                verify_list_dictionary_output(output, output_format, case_schema, expected, ids)
+                if index == 0:
+                    outputs.append(f"{route}={len(output)} B")
+        sliced = written_payload(invoke(command, "roundtrip", f"{input_format}-slice", payload))
+        verify_list_dictionary_output(sliced, input_format, schema,
+                                      [batch.slice(1) for batch in batches], [1])
+
+    reordered = parquet_list_dictionary_batches(
+        [["web", "etl"], ["web", None], ["etl", "web"], ["etl", None]], 2, row_group_size=2,
+    )
+    assert [batch.column(0).values.dictionary.to_pylist() for batch in reordered] == [
+        ["web", "etl"], ["etl", "web"],
+    ]
+    stream = encode(schema, reordered, "stream", options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=False))
+    assert (len(stream), hashlib.sha256(stream).hexdigest()) == (
+        1088, "225720251691ba0e5e41cd194317a3e3057f71e5c70073b63242ec5b3e08e1f7",
+    )
+    # This File writer rejection uses Stream input because PyArrow's File
+    # producer also rejects full dictionary replacement.
+    for payload in (stream, encode(schema, [reordered[0], reordered[1].slice(1, 0)], "stream")):
+        verify_messages(payload, "stream", [0], 2, dictionaries_before_batches=[[(0, None)], [(0, None)]])
+        for route in ("stream", "stream-to-file"):
+            assert invoke(command, "roundtrip", route, payload) == {
+                "kind": "unsupported", "stage": "roundtrip",
+                "reason": "IPC writer requires stable dictionaries across batches",
+            }
+    for route in ("stream-deltas", "stream-to-file-lz4"):
+        assert invoke(command, "roundtrip", route, encode(schema, batches, "stream")) == {
+            "kind": "unsupported", "stage": "roundtrip", "reason": "IPC writer type",
+        }
+    print(f"{target}: PyArrow Parquet List dictionary inputs, {', '.join(outputs)}. "
+          "Slices, zero rows, schema-only, independent IDs and refusals passed.", flush=True)
 
 
 def verify_readback(payload, file_format, schema, batches):
@@ -427,7 +539,9 @@ def verify_nested_deltas(command, target):
         verify_nested_file_delta(command, file, batches, ids, delta_frames)
         for route in ("stream", "stream-deltas"):
             result = invoke(command, "roundtrip", route, delta)
-            if result != {"kind": "unsupported", "stage": "roundtrip", "reason": "IPC writer type"}:
+            reason = ("IPC writer requires stable dictionaries across batches"
+                      if route == "stream" and not with_struct else "IPC writer type")
+            if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
                 raise ValueError(f"unexpected nested dictionary Writer result: {result}")
         print(f"{target}: PyArrow nested Stream with {len(ids)} dictionary ID(s), "
               f"5 batches, {len(ids) * 4} delta frames, full {len(full)} B, delta {len(delta)} B", flush=True)
@@ -721,7 +835,7 @@ def verify_rejections(command):
     ]
     arrays.extend(
         (pa.ListArray.from_arrays([0, 2], pa.array(values).dictionary_encode()), "IPC writer type")
-        for values in (["a", "a"], [1, 2])
+        for values in ([b"a", b"a"], [1, 2])
     )
     for file_format in READERS:
         for array, reason in arrays:
@@ -804,6 +918,7 @@ def verify(target, official_inputs):
         verify_replacements(command)
         verify_deltas(command, target)
         verify_nested_deltas(command, target)
+        verify_list_dictionary_writer(command, target)
         verify_int64_deltas(command, target)
         verify_int64_writer(command, target)
         verify_int64_replacements(command, target)
@@ -823,6 +938,8 @@ if __name__ == "__main__":
     parser.add_argument("--int64-writer-only", action="store_true",
                         help="run the Int64 Writer and Utf8 regression checks without the corpus")
     parser.add_argument("--int64-writer-output", type=Path, help="save the focused Writer outputs per target")
+    parser.add_argument("--list-dictionary-only", action="store_true",
+                        help="run only the Parquet List dictionary Writer checks")
     args = parser.parse_args()
     if not __debug__:
         parser.error("this verifier requires Python assertions; disable -O or PYTHONOPTIMIZE")
@@ -838,6 +955,16 @@ if __name__ == "__main__":
     if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
         raise ValueError(f"expected MoonBit compiler {MOONC_VERSION}")
     targets = (args.target,) if args.target else TARGETS
+    if args.list_dictionary_only:
+        if args.int64_only or args.int64_external is not None or args.int64_writer_only:
+            parser.error("--list-dictionary-only conflicts with Int64 checks")
+        for target in targets:
+            with TemporaryDirectory(prefix="arrow-list-dictionary-writer-") as temp:
+                command = build_probe(Path(temp), target, name="ipc")
+                health_check(command)
+                verify_list_dictionary_writer(command, target)
+                health_check(command)
+        raise SystemExit(0)
     if args.int64_writer_only:
         if args.int64_writer_output is not None:
             args.int64_writer_output.mkdir(parents=True, exist_ok=True)

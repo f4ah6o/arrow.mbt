@@ -4,10 +4,20 @@ fn has_nested_writer_dictionaries(schema : @arrow.Schema) -> Bool {
   .iter()
   .any(field => {
     match field.data_type {
+      List({ data_type: Dictionary(_, Utf8, _), .. }) => true
       List({ data_type: Struct(members), .. }) =>
         members.iter().any(leaf => leaf.data_type is Dictionary(_, Utf8, _))
       _ => false
     }
+  })
+}
+
+///|
+fn has_list_element_writer_dictionaries(schema : @arrow.Schema) -> Bool {
+  schema.fields
+  .iter()
+  .any(field => {
+    field.data_type is List({ data_type: Dictionary(_, Utf8, _), .. })
   })
 }
 
@@ -19,10 +29,17 @@ fn has_int64_writer_dictionaries(schema : @arrow.Schema) -> Bool {
 }
 
 ///|
+priv enum WriterDictionaryLocation {
+  Column
+  ListElement
+  ListStructMember(Int32)
+}
+
+///|
 priv struct WriterDictionaryField {
   id : Int64
   column : Int32
-  leaf_index : Int32?
+  location : WriterDictionaryLocation
 }
 
 ///|
@@ -31,12 +48,13 @@ fn WriterDictionaryField::values(
   batch : @arrow.RecordBatch,
 ) -> @arrow.ArrayData {
   let column = batch.columns[self.column]
-  let leaf = match self.leaf_index {
-    Some(index) => column.children[0].children[index]
-    None => column
+  let leaf = match self.location {
+    Column => column
+    ListElement => column.children[0]
+    ListStructMember(index) => column.children[0].children[index]
   }
   // A slice of the indices retains the entire attached dictionary. This
-  // also applies to a zero-row batch or a List selecting no Struct slots.
+  // also applies to a zero-row batch or a List selecting no child slots.
   leaf.dictionary.unwrap()
 }
 
@@ -50,13 +68,22 @@ fn writer_dictionary_fields(
   for column, field in schema.fields {
     match field.data_type {
       Dictionary(_, (Utf8 | Integer(Int64)), _) =>
-        fields.push({ id: column.to_int64(), column, leaf_index: None, })
+        fields.push({ id: column.to_int64(), column, location: Column, })
+      List({ data_type: Dictionary(_, Utf8, _), .. }) => {
+        nested_ids[column] = Map([(0, next_id)])
+        fields.push({ id: next_id, column, location: ListElement, })
+        next_id += 1L
+      }
       List({ data_type: Struct(members), .. }) => {
         let ids = Map([])
         for leaf_index, leaf in members {
           if leaf.data_type is Dictionary(_, Utf8, _) {
             ids[leaf_index] = next_id
-            fields.push({ id: next_id, column, leaf_index: Some(leaf_index), })
+            fields.push({
+              id: next_id,
+              column,
+              location: ListStructMember(leaf_index),
+            })
             next_id += 1L
           }
         }
@@ -105,7 +132,7 @@ fn WireBytes::preflight_stream_dictionary_batch(
         active.get(field.id),
         values,
         allow_replacement &&
-        field.leaf_index is None &&
+        field.location is Column &&
         values.data_type is (Utf8 | Integer(Int64)),
       ) {
       if pending.length().to_int64() >= messages_left {
