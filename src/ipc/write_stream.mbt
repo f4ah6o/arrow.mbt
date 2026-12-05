@@ -747,10 +747,10 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// Top-level Utf8 and signed Int64 dictionary columns retain their index type
 /// and ordering. Logically equal dictionaries are reused. A change emits a
 /// full replacement before the dependent record batch, including an append.
-/// Utf8 dictionaries used as elements of a top-level standard List or as
-/// direct members of its Struct elements must retain their logical dictionary
-/// values and order across all batches, including batches with no selected
-/// child slots.
+/// Utf8 dictionaries used as elements of a top-level standard List follow
+/// the same replacement rules, including batches with no selected child slots.
+/// Utf8 dictionaries in direct Struct members of a top-level List must retain
+/// their logical dictionary values and order across all batches.
 /// Schema and field metadata require explicit values; empty values are valid.
 /// The stream is limited to 64 MiB and the default reader's schema/batch limits.
 pub fn write_stream(
