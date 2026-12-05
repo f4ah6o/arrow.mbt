@@ -51,7 +51,7 @@ File では各 ID の辞書の値・順序・妥当性が全バッチで一致�
 DuckDB-Wasm `1.33.1-dev124.0` のブラウザー版で `insertArrowFromIPCStream` に渡す場合は、`write_stream(schema, batches)` で非圧縮の IPC Stream を作る。
 トップレベルの符号付き Int64 辞書が変わる場合は、この API が出力する全量置換を使う。 [合成入力での互換表と再現手順](conformance/duckdb-wasm/README.md#dev124-の双方向互換性)
 
-非圧縮の `write_file` と `write_stream` は、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーに Utf8 辞書を持てる。
+非圧縮の `write_file` と `write_stream` は、トップレベルの標準 `List<Dictionary<整数, Utf8>>` と、トップレベルの標準 `List<Struct<…>>` の直接の Struct メンバーにある Utf8 辞書に対応する。
 ネストした辞書は全バッチで論理値と順序が一致している必要がある。
 空の List、NULL の親、ゼロ行バッチでも、その列に付属する辞書を安定性の比較に含める。
 `write_stream_with_dictionary_deltas` と `write_file_lz4` はネストした辞書に対して `Unsupported` を返す。
@@ -119,6 +119,7 @@ Map の `keys_sorted` と entries、key、value のフィールド定義を保�
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
+Parquet 由来の `List<Dictionary<Int32, Utf8>>` の再生成と SHA-256 照合、File・Stream の全4経路、辞書順が変わった場合の拒否は、`python scripts/ipc_dictionary_writer_reference.py --list-dictionary-only` で確認できる。
 Int64 辞書では、PyArrow 26.0.1 で再生成して SHA-256 を照合した 16,384 行・4 バッチの File と Stream を使う。
 4 ターゲットそれぞれで File と Stream の全4経路を検証し、辞書フレームが ID ごとに一つであること、型と値が一致すること、出力が PyArrow の非辞書出力の 55% 以下であることを確認する。
 Int64 辞書置換は、PyArrow 26.0.1 で再生成して SHA-256 を照合した 5 バッチ・各 4,096 行の Stream を使い、辞書の初回定義と置換が計 4 フレームになること、およびバッチごとの辞書と物理インデックスが一致することを確認する。

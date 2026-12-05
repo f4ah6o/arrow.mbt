@@ -200,6 +200,7 @@ fn check_writer_schema(
               }
             }
           }
+          Dictionary(_, Utf8, _) if nested_dictionaries => ()
           scalar => ignore(write_type_tag(scalar))
         }
       }
@@ -255,7 +256,7 @@ fn WireBytes::write_field(
   field : @arrow.Field,
   dictionary_id : Int64,
   limits : ReadLimits,
-  nested_members? : Map[Int32, Int64],
+  child_dictionary_ids? : Map[Int32, Int64],
 ) -> Int32 raise @arrow.ArrowError {
   let (kind, dictionary) = match field.data_type {
     Dictionary(indices, (Utf8 | Integer(Int64)) as values, ordered) =>
@@ -316,10 +317,12 @@ fn WireBytes::write_field(
     let children = self.vector(fields.length(), 4, 4)
     self.link(item.slots[5], children)
     for child_index, child in fields {
-      let encoded = if kind is List(_) {
-        self.write_field(child, dictionary_id, limits, nested_members?)
+      let encoded = if kind is List({ data_type: Struct(_), .. }) {
+        // These IDs belong to Struct members. A direct List dictionary
+        // uses child index zero in the lookup below.
+        self.write_field(child, dictionary_id, limits, child_dictionary_ids?)
       } else {
-        let id = match nested_members {
+        let id = match child_dictionary_ids {
           Some(ids) => ids.get(child_index).unwrap_or(dictionary_id)
           None => dictionary_id
         }
@@ -350,7 +353,7 @@ fn WireBytes::write_schema(
     self.link(table.slots[2], metadata)
   }
   for index, field in schema.fields {
-    let nested_members = match nested_ids {
+    let child_dictionary_ids = match nested_ids {
       Some(ids) => ids.get(index)
       None => None
     }
@@ -358,7 +361,7 @@ fn WireBytes::write_schema(
       field,
       index.to_int64(),
       limits,
-      nested_members?,
+      child_dictionary_ids?,
     )
     self.link(fields + 4 + 4 * index, item)
   }

@@ -94,7 +94,14 @@ def verify(target, duckdb):
         verify_stream(command, roundtrip(command, "stream", source),
                       source, empty.schema, batches, [1])
 
-        for kind in (pa.list_(enum), pa.struct([("status", enum)]),
+        list_schema = pa.schema([("cases", pa.list_(enum))])
+        source = encode(list_schema, [], "stream")
+        output = roundtrip(command, "stream", source)
+        with pa.ipc.open_stream(output) as reader:
+            assert reader.schema.equals(list_schema, check_metadata=True)
+            assert list(reader) == []
+
+        for kind in (pa.struct([("status", enum)]),
                      pa.list_(pa.struct([("deeper", pa.list_(enum))])),
                      pa.large_list(pa.struct([("status", enum)])),
                      pa.list_(pa.struct([("status", pa.dictionary(pa.int8(), pa.large_string()))]))):

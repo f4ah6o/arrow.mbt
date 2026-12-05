@@ -1,10 +1,12 @@
 ///|
 fn roundtrip_response(input : Bytes, format : String) -> Json {
   let input_file = format == "file" ||
+    format == "file-slice" ||
     format == "file-repeat" ||
     format == "file-lz4" ||
     format == "file-to-stream"
   let output_file = format == "file" ||
+    format == "file-slice" ||
     format == "file-repeat" ||
     format == "stream-to-file"
   let decoded = Ok(
@@ -37,6 +39,14 @@ fn roundtrip_response(input : Bytes, format : String) -> Json {
     Err(error) => error_json(error, "decode")
     Ok((schema, batches, metadata)) =>
       try {
+        let batches = if format == "file-slice" || format == "stream-slice" {
+          ReadOnlyArray::makei(batches.length(), index => {
+            let batch = batches[index]
+            batch.slice(1L, batch.num_rows - 1L)
+          })
+        } else {
+          batches
+        }
         let bytes = if format == "file-lz4" || format == "stream-to-file-lz4" {
           @ipc.write_file_lz4(schema, batches, metadata~)
         } else if output_file {
