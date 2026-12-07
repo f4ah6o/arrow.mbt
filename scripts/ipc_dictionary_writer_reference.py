@@ -159,8 +159,10 @@ def parquet_list_dictionary_batches(rows, batch_size, *, row_group_size=None):
     return list(parquet.iter_batches(batch_size=batch_size))
 
 
-def verify_list_dictionary_output(payload, file_format, schema, batches, ids):
-    verify_messages(payload, file_format, ids, len(batches))
+def verify_list_dictionary_output(payload, file_format, schema, batches, ids, *,
+                                  dictionaries_before_batches=None):
+    verify_messages(payload, file_format, ids, len(batches),
+                    dictionaries_before_batches=dictionaries_before_batches)
     with READERS[file_format](payload) as reader:
         assert reader.schema.equals(schema, check_metadata=True)
         if file_format == "file":
@@ -206,14 +208,14 @@ def verify_list_dictionary_writer(command, target):
     }
     # Place a top-level dictionary at ordinal 1, which is the List element's
     # ID in the single-column case. Its dictionary and index layout differ.
-    mixed = []
-    for batch in [batches[0].slice(1, 0), *batches]:
+    def with_top_dictionary(batch):
         top = pa.DictionaryArray.from_arrays(
             pa.array([0, None, 0][:batch.num_rows], type=pa.int16()), pa.array(["top"]),
             ordered=True,
         )
-        mixed.append(batch.append_column("top", top))
+        return batch.append_column("top", top)
 
+    mixed = [with_top_dictionary(batch) for batch in [batches[0].slice(1, 0), *batches]]
     outputs = []
     for input_format, (size, digest) in pinned.items():
         payload = encode(schema, batches, input_format)
@@ -241,25 +243,51 @@ def verify_list_dictionary_writer(command, target):
     assert [batch.column(0).values.dictionary.to_pylist() for batch in reordered] == [
         ["web", "etl"], ["etl", "web"],
     ]
+    assert [batch.column(0).values.indices.to_pylist() for batch in reordered] == [
+        [0, 1, 0, None], [0, 1, 0, None],
+    ]
     stream = encode(schema, reordered, "stream", options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=False))
     assert (len(stream), hashlib.sha256(stream).hexdigest()) == (
         1088, "225720251691ba0e5e41cd194317a3e3057f71e5c70073b63242ec5b3e08e1f7",
     )
-    # This File writer rejection uses Stream input because PyArrow's File
-    # producer also rejects full dictionary replacement.
-    for payload in (stream, encode(schema, [reordered[0], reordered[1].slice(1, 0)], "stream")):
+    a, b = reordered
+    zero = [a, b.slice(1, 0)]
+    replacement_frames = [[(1, None)], [(1, None)]]
+    # Use Stream input for the File rejection too. PyArrow's File producer
+    # also rejects full dictionary replacement.
+    for payload, expected in ((stream, reordered), (encode(schema, zero, "stream"), zero)):
         verify_messages(payload, "stream", [0], 2, dictionaries_before_batches=[[(0, None)], [(0, None)]])
-        for route in ("stream", "stream-to-file"):
-            assert invoke(command, "roundtrip", route, payload) == {
-                "kind": "unsupported", "stage": "roundtrip",
-                "reason": "IPC writer requires stable dictionaries across batches",
-            }
+        assert invoke(command, "roundtrip", "stream-to-file", payload) == {
+            "kind": "unsupported", "stage": "roundtrip",
+            "reason": "IPC writer requires stable dictionaries across batches",
+        }
+        result = invoke(command, "roundtrip", "stream", payload)
+        assert result["kind"] == "ok", result
+        output = written_payload(result)
+        verify_list_dictionary_output(output, "stream", schema, expected, [1],
+                                      dictionaries_before_batches=replacement_frames)
+    sliced = written_payload(invoke(command, "roundtrip", "stream-slice", stream))
+    verify_list_dictionary_output(sliced, "stream", schema, [a.slice(1), b.slice(1)], [1],
+                                  dictionaries_before_batches=replacement_frames)
+
+    for first_b in (b, b.slice(1, 0)):
+        repeated = [
+            with_top_dictionary(batch).append_column("stable_tags", a.column(0).slice(0, batch.num_rows))
+            for batch in (a, a, first_b, b)
+        ]
+        mixed_schema = repeated[0].schema
+        payload = encode(mixed_schema, repeated, "stream")
+        output = written_payload(invoke(command, "roundtrip", "stream", payload))
+        expected_frames = [[(3, None), (1, None), (4, None)], [], [(3, None)], []]
+        verify_list_dictionary_output(output, "stream", mixed_schema, repeated, [3, 1, 4],
+                                      dictionaries_before_batches=expected_frames)
     for route in ("stream-deltas", "stream-to-file-lz4"):
         assert invoke(command, "roundtrip", route, encode(schema, batches, "stream")) == {
             "kind": "unsupported", "stage": "roundtrip", "reason": "IPC writer type",
         }
     print(f"{target}: PyArrow Parquet List dictionary inputs, {', '.join(outputs)}. "
-          "Slices, zero rows, schema-only, independent IDs and refusals passed.", flush=True)
+          "Full replacements, slices, zero rows, schema-only, independent IDs and refusals passed.",
+          flush=True)
 
 
 def verify_readback(payload, file_format, schema, batches):
@@ -537,12 +565,32 @@ def verify_nested_deltas(command, target):
 
         file = encode(schema, batches, "file", options=delta_options)
         verify_nested_file_delta(command, file, batches, ids, delta_frames)
-        for route in ("stream", "stream-deltas"):
-            result = invoke(command, "roundtrip", route, delta)
-            reason = ("IPC writer requires stable dictionaries across batches"
-                      if route == "stream" and not with_struct else "IPC writer type")
-            if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
-                raise ValueError(f"unexpected nested dictionary Writer result: {result}")
+
+        refusals = {"stream-deltas": "IPC writer type"}
+        if with_struct:
+            refusals["stream"] = "IPC writer type"
+        else:
+            # The ordinary Writer emits complete per-batch dictionaries even
+            # when the input defines each extension with a delta.
+            for payload in (full, delta):
+                output = written_payload(invoke(command, "roundtrip", "stream", payload))
+                verify_list_dictionary_output(
+                    output, "stream", schema, batches, [1],
+                    dictionaries_before_batches=[[(1, None)] for _ in batches],
+                )
+                assert invoke(command, "read-dictionaries", "stream", output) == {
+                    "kind": "ok", "data": expected, "dictionaries": snapshots,
+                }
+            refusals["stream-to-file"] = "IPC writer requires stable dictionaries across batches"
+            refusals["stream-to-file-lz4"] = "IPC writer type"
+            print(f"{target}: ordinary List dictionary Stream preserved all snapshots "
+                  "and emitted five full definitions from both inputs", flush=True)
+        for payload in (full, delta):
+            for route, reason in refusals.items():
+                result = invoke(command, "roundtrip", route, payload)
+                assert result == {"kind": "unsupported", "stage": "roundtrip", "reason": reason}, (
+                    route, result.get("kind"), result.get("stage"), result.get("reason"),
+                )
         print(f"{target}: PyArrow nested Stream with {len(ids)} dictionary ID(s), "
               f"5 batches, {len(ids) * 4} delta frames, full {len(full)} B, delta {len(delta)} B", flush=True)
         print(f"{target}: PyArrow nested File with {len(ids)} dictionary ID(s), "

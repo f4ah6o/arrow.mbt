@@ -128,12 +128,15 @@ fn WireBytes::preflight_stream_dictionary_batch(
   for field in fields {
     let values = field.values(batch)
     check_writer_dictionary_rows(values, limits)
+    let can_replace = match field.location {
+      Column => values.data_type is (Utf8 | Integer(Int64))
+      ListElement => values.data_type is Utf8
+      ListStructMember(_) => false
+    }
     if writer_dictionary_changed(
         active.get(field.id),
         values,
-        allow_replacement &&
-        field.location is Column &&
-        values.data_type is (Utf8 | Integer(Int64)),
+        allow_replacement && can_replace,
       ) {
       if pending.length().to_int64() >= messages_left {
         raise @arrow.LimitExceeded("IPC writer message limit")

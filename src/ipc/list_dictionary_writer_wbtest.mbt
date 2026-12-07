@@ -166,6 +166,69 @@ test "List dictionary writer preflights the selected indices and complete dictio
 }
 
 ///|
+test "ordinary Stream preflights a List dictionary replacement on a zero-row batch" {
+  let a = list_dictionary_writer_batch(
+    delta_test_values([Some("web"), Some("etl")]),
+  ).slice(0L, 0L)
+  let b = list_dictionary_writer_batch(
+    delta_test_values([Some("01234567890123456789012345678901"), None]),
+  ).slice(1L, 0L)
+  let schema = a.schema
+  let batches : ReadOnlyArray[@arrow.RecordBatch] = [a, b]
+  // The replacement body has 8 bytes of validity, 16 of offsets and 32 of data.
+  let limits = { ..ReadLimits::default(), max_messages: 5, max_body_bytes: 56, }
+  let bytes = write_list_dictionary_test(schema, batches, limits, false)
+  assert_eq(
+    write_list_dictionary_test(
+      schema,
+      batches,
+      limits,
+      false,
+      output_limit=bytes.length(),
+    ),
+    bytes,
+  )
+  let stream = read_stream(bytes)
+  assert_eq(stream.batches.map(batch => batch.num_rows), [0L, 0L])
+  let words = stream.batches[1].columns[0].children[0].dictionary.unwrap()
+  assert_true(
+    same_dictionary(words, b.columns[0].children[0].dictionary.unwrap()),
+  )
+  let tighter = { ..limits, max_messages: 4, max_body_bytes: 55, }
+  ignore(write_list_dictionary_test(schema, [a, a], tighter, false))
+  for
+    (tighter, reason) in [
+      ({ ..limits, max_messages: 4, }, "IPC writer message limit"),
+      (
+        { ..limits, max_body_bytes: 55, },
+        "IPC writer batch body or buffer limit",
+      ),
+    ] {
+    assert_true(
+      (Ok(write_list_dictionary_test(schema, batches, tighter, false)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded(message)) &&
+      message == reason,
+    )
+  }
+  assert_true(
+    (Ok(
+      write_list_dictionary_test(
+        schema,
+        batches,
+        limits,
+        false,
+        output_limit=bytes.length() - 1,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer byte limit")),
+  )
+}
+
+///|
 test "List dictionary writer validates dictionary values even with no selected indices" {
   let malformed = @arrow.ArrayData::new(Utf8, 2L, buffers=[
     @arrow.Buffer::new(b"\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00").view(),
