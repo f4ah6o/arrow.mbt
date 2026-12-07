@@ -565,12 +565,32 @@ def verify_nested_deltas(command, target):
 
         file = encode(schema, batches, "file", options=delta_options)
         verify_nested_file_delta(command, file, batches, ids, delta_frames)
-        for route in ("stream", "stream-deltas"):
-            result = invoke(command, "roundtrip", route, delta)
-            reason = ("IPC writer requires stable dictionaries across batches"
-                      if route == "stream" and not with_struct else "IPC writer type")
-            if result != {"kind": "unsupported", "stage": "roundtrip", "reason": reason}:
-                raise ValueError(f"unexpected nested dictionary Writer result: {result}")
+
+        refusals = {"stream-deltas": "IPC writer type"}
+        if with_struct:
+            refusals["stream"] = "IPC writer type"
+        else:
+            # The ordinary Writer emits complete per-batch dictionaries even
+            # when the input defines each extension with a delta.
+            for payload in (full, delta):
+                output = written_payload(invoke(command, "roundtrip", "stream", payload))
+                verify_list_dictionary_output(
+                    output, "stream", schema, batches, [1],
+                    dictionaries_before_batches=[[(1, None)] for _ in batches],
+                )
+                assert invoke(command, "read-dictionaries", "stream", output) == {
+                    "kind": "ok", "data": expected, "dictionaries": snapshots,
+                }
+            refusals["stream-to-file"] = "IPC writer requires stable dictionaries across batches"
+            refusals["stream-to-file-lz4"] = "IPC writer type"
+            print(f"{target}: ordinary List dictionary Stream preserved all snapshots "
+                  "and emitted five full definitions from both inputs", flush=True)
+        for payload in (full, delta):
+            for route, reason in refusals.items():
+                result = invoke(command, "roundtrip", route, payload)
+                assert result == {"kind": "unsupported", "stage": "roundtrip", "reason": reason}, (
+                    route, result.get("kind"), result.get("stage"), result.get("reason"),
+                )
         print(f"{target}: PyArrow nested Stream with {len(ids)} dictionary ID(s), "
               f"5 batches, {len(ids) * 4} delta frames, full {len(full)} B, delta {len(delta)} B", flush=True)
         print(f"{target}: PyArrow nested File with {len(ids)} dictionary ID(s), "
