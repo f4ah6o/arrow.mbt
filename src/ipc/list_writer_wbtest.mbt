@@ -150,7 +150,9 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
       (Ok(write_file(schema, [])) catch { error => Err(error) })
       is Err(Unsupported(_)),
     )
-    if !(leaf_type is (List(_) | Dictionary(_, _, _) | Utf8View | BinaryView)) {
+    // The Int8 FixedSizeList is supported only as a top-level column.
+    if leaf_type != FixedSizeList(leaf, 2) &&
+      !(leaf_type is (List(_) | Dictionary(_, _, _) | Utf8View | BinaryView)) {
       let schema = @arrow.Schema::new([@arrow.Field::new("outer", leaf_type)])
       assert_true(
         (Ok(write_stream(schema, [])) catch { error => Err(error) })

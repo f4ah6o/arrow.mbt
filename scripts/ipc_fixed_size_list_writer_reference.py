@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Float16/Float32/Float64 FixedSizeList IPC and Feather V2 writing with PyArrow."""
+"""Check Int8/Float16/Float32/Float64 FixedSizeList IPC and Feather V2 writing with PyArrow."""
 
 import argparse
 import io
@@ -26,7 +26,9 @@ HALF_BITS = (0x8000, 0x7E45, 0xBE00, 0x4100, 0xDEAD, 0x4200)
 BITS = (0x80000000, 0x7FC12345, 0xBFC00000, 0x40200000, 0xDEADBEEF, 0x40400000)
 DOUBLE_BITS = (0x8000000000000000, 0x7FF8000000012345, 0xBFF8000000000000,
                0x4004000000000000, 0x0123456789ABCDEF, 0x4008000000000000)
+SIGNED_VALUES = (-128, 127, -2, 4, -83, 3)
 SLICED_VALUES = {
+    pa.int8(): ("b", SIGNED_VALUES, 1),
     pa.float16(): ("H", HALF_BITS, 0x3C00),
     pa.float32(): ("I", BITS, 0x3F800000),
     pa.float64(): ("Q", DOUBLE_BITS, 0x3FF0000000000000),
@@ -90,16 +92,25 @@ def verify_types(payload, fmt, schema, expected_wire_schema):
             assert (0 if slot is None else buf.unpack("<i", slot)) == expected.type.list_size
             child, = buf.vector(field, 5)
             assert buf.string(child, 0) == expected.type.value_field.name.encode()
-            assert buf.unpack("<B", buf.slot(child, 2)) == 3  # FloatingPoint.
+            tag = buf.unpack("<B", buf.slot(child, 2))
             precision = buf.ref(child, 3)
-            slot = buf.slot(precision, 0, width=2)
-            observed_precision = 0 if slot is None else buf.unpack("<h", slot)  # Defaults to HALF.
-            assert observed_precision == WIRE_PRECISION[expected.type.value_type]
+            if pa.types.is_int8(expected.type.value_type):
+                assert tag == 2  # Int.
+                assert buf.unpack("<i", buf.slot(precision, 0, width=4)) == 8
+                assert buf.unpack("<B", buf.slot(precision, 1)) == 1  # is_signed.
+            else:
+                assert tag == 3  # FloatingPoint.
+                slot = buf.slot(precision, 0, width=2)
+                observed_precision = 0 if slot is None else buf.unpack("<h", slot)  # Defaults to HALF.
+                assert observed_precision == WIRE_PRECISION[expected.type.value_type]
 
 
 def verify_sliced_values(batch):
     first, hidden, last = batch.column(0).to_pylist()
-    assert first[0] == 0 and math.copysign(1, first[0]) == -1 and math.isnan(first[1])
+    if pa.types.is_int8(batch.schema.field(0).type.value_type):
+        assert first == [-128, 127]
+    else:
+        assert first[0] == 0 and math.copysign(1, first[0]) == -1 and math.isnan(first[1])
     assert hidden is None and last == [None, 3.0]
     assert batch.column(1).to_pylist() == [[], None, []]
 
@@ -133,10 +144,10 @@ def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batc
             assert empty.num_rows == 0
             verify_sliced_values(batch)
             dtype, bits, _ = SLICED_VALUES[schema.field(0).type.value_type]
-            float_bytes = struct.pack(f"<6{dtype}", *bits)
+            value_bytes = struct.pack(f"<6{dtype}", *bits)
             layout = [
                 ([(3, 1), (6, 1), (3, 1), (0, 0)], [
-                    b"\x05", b"\x2f", float_bytes, b"\x05", b"", b"",
+                    b"\x05", b"\x2f", value_bytes, b"\x05", b"", b"",
                 ]),
                 ([(0, 0)] * 4, [b""] * 6),
             ]
@@ -156,6 +167,8 @@ def verify_lz4_output(encoded, raw, schema, expected, with_batches):
     assert table.schema.equals(schema, check_metadata=True)
     if with_batches:
         assert {"raw", "empty"} <= kinds
+        if pa.types.is_int8(schema.field(0).type.value_type):
+            assert kinds == {"raw", "empty"}
         verify_sliced_values(table)
     else:
         assert not kinds and table.num_rows == 0
@@ -177,6 +190,33 @@ def verify_repeated_lz4(command, vector):
         command, encode("file", schema, [batch]), pa.Table.from_batches([batch]), [rows],
     )
     assert kinds == {"empty", "framed"} and modes == {"compressed"}
+
+
+def verify_signed_lz4_frame(command, vector):
+    rows = 1024
+    parent_validity = b"\x55" * (rows // 8)
+    child_validity = b"\xbb" * (rows // 4)
+    # Each pair of rows has two valid extrema, then a null parent covering
+    # both a null child with hidden bytes and a physically valid child.
+    raw_values = struct.pack("<4b", -128, 127, -83, -2) * (rows // 2)
+    child = pa.Array.from_buffers(pa.int8(), 2 * rows, [
+        pa.py_buffer(child_validity), pa.py_buffer(raw_values),
+    ])
+    schema = pa.schema([vector])
+    column = pa.Array.from_buffers(vector.type, rows, [pa.py_buffer(parent_validity)], children=[child])
+    batch = pa.record_batch([column], schema=schema)
+    payload = encode("file", schema, [batch])
+    raw = output(command, "file", payload)
+    encoded = output(command, "file-lz4", payload)
+    for result, compressed in ((raw, False), (encoded, True)):
+        verify_types(result, "file", schema, wire_schema(payload, "file"))
+        _, message = pa.ipc.MessageReader.open_stream(result[8:])
+        verify_layout(message, [(rows, rows // 2), (2 * rows, rows // 2)],
+                      [parent_validity, child_validity, raw_values], compressed)
+    assert compare_buffers(encoded, raw) == ({"framed"}, {"compressed"})
+    table = feather.read_table(io.BytesIO(encoded))
+    table.validate(full=True)
+    assert table.equals(pa.Table.from_batches([batch]), check_metadata=True)
 
 
 def verify_routes(command, payload, source, schema, fixture, with_batches=True):
@@ -201,6 +241,7 @@ def verify(target, raw):
         command = build_probe(Path(work), target, name="ipc")
         health_check(command)
         for precision, suffix in (
+            (pa.int8(), "-int8"),
             (pa.float16(), "-half"),
             (pa.float32(), ""),
             (pa.float64(), "-double"),
@@ -221,12 +262,15 @@ def verify(target, raw):
                     verify_lz4_output(encoded, result, schema, expected, True)
                     verify_lz4_output(output(command, "file-lz4", schema_only),
                                       output(command, "file", schema_only), schema, expected, False)
-            verify_repeated_lz4(command, schema.field(0))
+            if pa.types.is_int8(precision):
+                verify_signed_lz4_frame(command, schema.field(0))
+            else:
+                verify_repeated_lz4(command, schema.field(0))
 
         verify_routes(command, raw, "stream", vector_schema, "vector")
         verify_routes(command, encode("file", vector_schema, [vector]), "file", vector_schema, "vector")
         health_check(command)
-    print(f"{target}: Float16/Float32/Float64 FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
+    print(f"{target}: Int8/Float16/Float32/Float64 FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
           "Float32 DuckDB-Wasm capture unchanged", flush=True)
 
 
