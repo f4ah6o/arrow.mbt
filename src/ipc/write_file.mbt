@@ -89,6 +89,7 @@ fn WireBytes::prepare_footer(
 ///|
 /// Encodes a non-compressed IPC V5 File with footer-indexed record batches.
 /// Supports the same column types and limits as `write_stream`.
+/// Top-level FixedSizeList columns support immediate Float16, Float32 or Float64 elements.
 /// Each dictionary field must have the same values in the same order in all batches.
 /// File footer metadata is separate from schema and field metadata; all require
 /// explicit values, which may be empty.

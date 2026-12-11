@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Float32/Float64 FixedSizeList IPC writing with PyArrow and a DuckDB-Wasm Float32 capture."""
+"""Check Float16/Float32/Float64 FixedSizeList IPC writing with PyArrow and a DuckDB-Wasm Float32 capture."""
 
 import argparse
 import math
@@ -19,18 +19,23 @@ from ipc_writer_reference import verify_framing
 from typed_array_reference import build_probe
 
 
+HALF_BITS = (0x8000, 0x7E45, 0xBE00, 0x4100, 0xDEAD, 0x4200)
 BITS = (0x80000000, 0x7FC12345, 0xBFC00000, 0x40200000, 0xDEADBEEF, 0x40400000)
 DOUBLE_BITS = (0x8000000000000000, 0x7FF8000000012345, 0xBFF8000000000000,
                0x4004000000000000, 0x0123456789ABCDEF, 0x4008000000000000)
+SLICED_VALUES = {
+    pa.float16(): ("H", HALF_BITS, 0x3C00),
+    pa.float32(): ("I", BITS, 0x3F800000),
+    pa.float64(): ("Q", DOUBLE_BITS, 0x3FF0000000000000),
+}
+WIRE_PRECISION = {pa.float16(): 0, pa.float32(): 1, pa.float64(): 2}
 IDS = (9007199254740993, 9007199254740994, 9007199254740995, 9007199254740996)
 VECTORS = ([1.0, 2.0, 3.0, 4.0], [1.0, 2.25, 3.0, 4.0],
            [4.0, 3.0, 2.0, 1.0], [0.0, -0.5, 0.0, 0.25])
 
 
-def sliced_fixture(double=False):
-    precision = pa.float64() if double else pa.float32()
-    dtype, bits, one = (("Q", DOUBLE_BITS, 0x3FF0000000000000) if double
-                        else ("I", BITS, 0x3F800000))
+def sliced_fixture(precision):
+    dtype, bits, one = SLICED_VALUES[precision]
     child = pa.field("", precision, metadata=pa.KeyValueMetadata([
         (b"tag", b"first"), (b"tag", b""),
     ]))
@@ -81,8 +86,9 @@ def verify_types(payload, fmt, schema, expected_wire_schema):
             assert buf.string(child, 0) == expected.type.value_field.name.encode()
             assert buf.unpack("<B", buf.slot(child, 2)) == 3  # FloatingPoint.
             precision = buf.ref(child, 3)
-            expected_precision = 2 if pa.types.is_float64(expected.type.value_type) else 1
-            assert buf.unpack("<h", buf.slot(precision, 0, width=2)) == expected_precision
+            slot = buf.slot(precision, 0, width=2)
+            observed_precision = 0 if slot is None else buf.unpack("<h", slot)  # Defaults to HALF.
+            assert observed_precision == WIRE_PRECISION[expected.type.value_type]
 
 
 def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batches):
@@ -116,8 +122,8 @@ def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batc
             assert first[0] == 0 and math.copysign(1, first[0]) == -1 and math.isnan(first[1])
             assert hidden is None and last == [None, 3.0]
             assert batch.column(1).to_pylist() == [[], None, []]
-            float_bytes = (struct.pack("<6Q", *DOUBLE_BITS) if fixture == "sliced-double"
-                           else struct.pack("<6I", *BITS))
+            dtype, bits, _ = SLICED_VALUES[schema.field(0).type.value_type]
+            float_bytes = struct.pack(f"<6{dtype}", *bits)
             layout = [
                 ([(3, 1), (6, 1), (3, 1), (0, 0)], [
                     b"\x05", b"\x2f", float_bytes, b"\x05", b"", b"",
@@ -141,8 +147,6 @@ def verify_routes(command, payload, source, schema, fixture, with_batches=True):
 
 
 def verify(target, raw):
-    schema, batches = sliced_fixture()
-    double_schema, double_batches = sliced_fixture(double=True)
     vector_schema = pa.schema([
         pa.field("item_id", pa.int64()),
         pa.field("embedding", pa.list_(pa.field("", pa.float32()), 4)),
@@ -155,26 +159,25 @@ def verify(target, raw):
     with TemporaryDirectory(prefix="arrow-ipc-fixed-size-list-") as work:
         command = build_probe(Path(work), target, name="ipc")
         health_check(command)
-        for source in ("file", "stream"):
-            for selected in (batches, []):
-                verify_routes(command, encode(source, schema, selected), source, schema,
-                              "sliced", with_batches=bool(selected))
-            for selected in (double_batches, []):
-                verify_routes(command, encode(source, double_schema, selected), source, double_schema,
-                              "sliced-double", with_batches=bool(selected))
-            name = "file-fixed-size-list" if source == "file" else "fixed-size-list"
-            result = written_payload(invoke(command, "write", name))
-            verify_output(result, source, schema, wire_schema(encode(source, schema, []), source),
-                          "sliced", True)
-            result = written_payload(invoke(command, "write", name + "-double"))
-            verify_output(result, source, double_schema,
-                          wire_schema(encode(source, double_schema, []), source),
-                          "sliced-double", True)
+        for precision, suffix in (
+            (pa.float16(), "-half"),
+            (pa.float32(), ""),
+            (pa.float64(), "-double"),
+        ):
+            schema, batches = sliced_fixture(precision)
+            for source in ("file", "stream"):
+                for selected in (batches, []):
+                    verify_routes(command, encode(source, schema, selected), source, schema,
+                                  "sliced", with_batches=bool(selected))
+                name = "file-fixed-size-list" if source == "file" else "fixed-size-list"
+                result = written_payload(invoke(command, "write", name + suffix))
+                verify_output(result, source, schema, wire_schema(encode(source, schema, []), source),
+                              "sliced", True)
 
         verify_routes(command, raw, "stream", vector_schema, "vector")
         verify_routes(command, encode("file", vector_schema, [vector]), "file", vector_schema, "vector")
         health_check(command)
-    print(f"{target}: Float32/Float64 FixedSizeList matches PyArrow; Float32 DuckDB-Wasm capture unchanged", flush=True)
+    print(f"{target}: Float16/Float32/Float64 FixedSizeList matches PyArrow; Float32 DuckDB-Wasm capture unchanged", flush=True)
 
 
 def main():
