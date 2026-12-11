@@ -558,7 +558,31 @@ test "LZ4 top-level Struct charges hidden physical data against the decoded body
 
 ///|
 test "LZ4 FixedSizeList preflight counts sliced parent and child buffers" {
-  let leaf = @arrow.Field::new("item", FloatingPoint(Half))
+  check_fixed_size_list_lz4_budget(
+    FloatingPoint(Half),
+    b"\x00\x3c\x00\x3c\x00\x3c\x00\x80\x45\x7e\x00\xbe\x00\x41\xad\xde\x00\x42",
+    b"\x00\x80\x45\x7e\x00\xbe\x00\x41\xad\xde\x00\x42",
+    32,
+    56,
+  )
+  check_fixed_size_list_lz4_budget(
+    Integer(Int8),
+    b"\x01\x02\x03\x80\x7f\xfe\x04\xad\x03",
+    b"\x80\x7f\xfe\x04\xad\x03",
+    24,
+    48,
+  )
+}
+
+///|
+fn check_fixed_size_list_lz4_budget(
+  element : @arrow.DataType,
+  values : Bytes,
+  selected : Bytes,
+  padded_raw : Int32,
+  wire : Int32,
+) -> Unit raise {
+  let leaf = @arrow.Field::new("item", element)
   let kind : @arrow.DataType = FixedSizeList(leaf, 2)
   let schema = @arrow.Schema::new([@arrow.Field::new("vector", kind)])
   let child = @arrow.ArrayData::new(
@@ -566,11 +590,7 @@ test "LZ4 FixedSizeList preflight counts sliced parent and child buffers" {
     8L,
     offset=1L,
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x7f\x01").view(), 9L),
-    buffers=[
-      @arrow.Buffer::new(
-        b"\x00\x3c\x00\x3c\x00\x3c\x00\x80\x45\x7e\x00\xbe\x00\x41\xad\xde\x00\x42",
-      ).view(),
-    ],
+    buffers=[@arrow.Buffer::new(values).view()],
   )
   let parent = @arrow.ArrayData::new(
     kind,
@@ -579,44 +599,54 @@ test "LZ4 FixedSizeList preflight counts sliced parent and child buffers" {
     children=[child],
   )
   let batch = @arrow.RecordBatch::new(schema, [parent]).slice(1L, 3L)
-  // Two one-byte validity bitmaps and six Half values.
+  // Two one-byte validity bitmaps and six child values.
   let metadata = 104 + 16 * (2 + 3)
-  let budget = preflight_lz4_batch(batch.columns, 14, metadata)
+  let raw = 2 + selected.length()
+  let budget = preflight_lz4_batch(batch.columns, raw, metadata)
   assert_eq(budget.nodes, 2L)
   assert_eq(budget.descriptors, 3L)
-  assert_eq(budget.raw, 14L)
-  assert_eq(budget.padded_raw, 32L)
+  assert_eq(budget.raw, raw.to_int64())
+  assert_eq(budget.padded_raw, padded_raw.to_int64())
   assert_eq(budget.wire_metadata(), metadata.to_int64())
   assert_true(
-    (Ok(preflight_lz4_batch(batch.columns, 13, metadata)) catch {
+    (Ok(preflight_lz4_batch(batch.columns, raw - 1, metadata)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer LZ4 raw body limit")),
   )
   assert_true(
-    (Ok(preflight_lz4_batch(batch.columns, 14, metadata - 1)) catch {
+    (Ok(preflight_lz4_batch(batch.columns, raw, metadata - 1)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer LZ4 record metadata limit")),
   )
   // All three buffers use the raw fallback with an eight-byte prefix.
-  let staged = write_lz4_batch(batch.columns, budget, 56, 120)
+  let staged = write_lz4_batch(batch.columns, budget, wire, 120)
   assert_eq(staged.nodes, [(3L, 1L), (6L, 1L)])
-  assert_eq(staged.buffers, [(0L, 9L), (16L, 9L), (32L, 20L)])
-  assert_eq(staged.body.bytes.length(), 56)
+  assert_eq(staged.buffers, [
+    (0L, 9L),
+    (16L, 9L),
+    (32L, 8L + selected.length().to_int64()),
+  ])
+  assert_eq(staged.body.bytes.length(), wire)
   assert_true(
-    (Ok(write_lz4_batch(batch.columns, budget, 55, 120)) catch {
+    (Ok(write_lz4_batch(batch.columns, budget, wire - 1, 120)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer byte limit")),
   )
   let limits = {
     ..ReadLimits::default(),
-    max_body_bytes: 56,
+    max_body_bytes: wire,
     max_values_per_batch: 9L,
   }
   let bytes = write_file_with_limits(schema, [batch], [], limits, lz4=true)
-  assert_eq(read_file(bytes, limits~).batches[0].num_rows, 3L)
+  let decoded = read_file(bytes, limits~).batches[0]
+  assert_eq(decoded.num_rows, 3L)
+  assert_eq(
+    decoded.columns[0].children[0].buffers[0].as_bytes_view(),
+    selected[:],
+  )
   assert_true(
     (Ok(
       write_file_with_limits(

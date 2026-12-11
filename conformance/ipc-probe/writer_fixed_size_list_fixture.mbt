@@ -1,16 +1,16 @@
 ///|
 fn writer_fixed_size_list_fixture(
   file : Bool,
-  precision : @arrow.FloatPrecision,
+  element : @arrow.DataType,
   lz4~ : Bool = false,
 ) -> Bytes raise @arrow.ArrowError {
-  let child = @arrow.Field::new("", FloatingPoint(precision), metadata=[
+  let child = @arrow.Field::new("", element, metadata=[
     { key: b"tag", value: Some(b"first"), },
     { key: b"tag", value: Some(b""), },
   ])
   let empty_child = @arrow.Field::new(
     "要素",
-    FloatingPoint(precision),
+    element,
     nullable=false,
   )
   let vector : @arrow.DataType = FixedSizeList(child, 2)
@@ -31,13 +31,15 @@ fn writer_fixed_size_list_fixture(
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\xff\x0d").view(), 12L),
     buffers=[
       @arrow.Buffer::new(
-        match precision {
-          Half =>
+        match element {
+          Integer(Int8) => b"\x01\x01\x01\x01\x01\x80\x7f\xfe\x04\xad\x03\x01"
+          FloatingPoint(Half) =>
             b"\x00\x3c\x00\x3c\x00\x3c\x00\x3c\x00\x3c\x00\x80\x45\x7e\x00\xbe\x00\x41\xad\xde\x00\x42\x00\x3c"
-          Double =>
+          FloatingPoint(Double) =>
             b"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x80\x45\x23\x01\x00\x00\x00\xf8\x7f\x00\x00\x00\x00\x00\x00\xf8\xbf\x00\x00\x00\x00\x00\x00\x04\x40\xef\xcd\xab\x89\x67\x45\x23\x01\x00\x00\x00\x00\x00\x00\x08\x40\x00\x00\x00\x00\x00\x00\xf0\x3f"
-          Single =>
+          FloatingPoint(Single) =>
             b"\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x00\x80\x45\x23\xc1\x7f\x00\x00\xc0\xbf\x00\x00\x20\x40\xef\xbe\xad\xde\x00\x00\x40\x40\x00\x00\x80\x3f"
+          _ => abort("invalid FixedSizeList fixture element")
         },
       ).view(),
     ],

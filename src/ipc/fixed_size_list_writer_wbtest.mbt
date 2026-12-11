@@ -1,32 +1,40 @@
 ///|
 test "FixedSizeList writer budgets selected rows, values and all three aligned buffers" {
-  for precision in [@arrow.FloatPrecision::Half, Single, Double] {
-    check_fixed_size_list_budget(precision)
+  for
+    element in [
+      @arrow.DataType::Integer(Int8),
+      FloatingPoint(Half),
+      FloatingPoint(Single),
+      FloatingPoint(Double),
+    ] {
+    check_fixed_size_list_budget(element)
   }
 }
 
 ///|
-fn check_fixed_size_list_budget(precision : @arrow.FloatPrecision) -> Unit raise {
-  let leaf = @arrow.Field::new("", FloatingPoint(precision))
-  let (body_limit, values, selected_values) = match precision {
-    Half =>
+fn check_fixed_size_list_budget(element : @arrow.DataType) -> Unit raise {
+  let leaf = @arrow.Field::new("", element)
+  let (body_limit, values, selected_values) = match element {
+    Integer(Int8) => (24, b"\x01\x02\x80\xad\x7f", b"\x80\xad\x7f")
+    FloatingPoint(Half) =>
       (
         24,
         b"\x00\x3c\x00\x3c\x00\x80\x45\x7e\x00\x3c",
         b"\x00\x80\x45\x7e\x00\x3c",
       )
-    Single =>
+    FloatingPoint(Single) =>
       (
         32,
         b"\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x00\x80\x45\x23\xc1\x7f\x00\x00\x80\x3f",
         b"\x00\x00\x00\x80\x45\x23\xc1\x7f\x00\x00\x80\x3f",
       )
-    Double =>
+    FloatingPoint(Double) =>
       (
         40,
         b"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x80\x45\x23\x01\x00\x00\x00\xf8\x7f\x00\x00\x00\x00\x00\x00\xf0\x3f",
         b"\x00\x00\x00\x00\x00\x00\x00\x80\x45\x23\x01\x00\x00\x00\xf8\x7f\x00\x00\x00\x00\x00\x00\xf0\x3f",
       )
+    _ => abort("invalid FixedSizeList test element")
   }
   let kind : @arrow.DataType = FixedSizeList(leaf, 1)
   let schema = @arrow.Schema::new([@arrow.Field::new("vector", kind)])
@@ -53,7 +61,7 @@ fn check_fixed_size_list_budget(precision : @arrow.FloatPrecision) -> Unit raise
     max_body_bytes: body_limit,
   }
   // Two FieldNodes and three Buffer entries: parent validity, child validity,
-  // and 6, 12 or 24 child value bytes, including the NaN under the null parent.
+  // and 3, 6, 12 or 24 child value bytes, including bytes under the null parent.
   assert_eq(
     preflight_batch_size(
       batch.columns,
@@ -135,8 +143,13 @@ fn check_fixed_size_list_budget(precision : @arrow.FloatPrecision) -> Unit raise
 
 ///|
 test "FixedSizeList width zero does not multiply or divide by its parent offset" {
-  for precision in [@arrow.FloatPrecision::Half, Single] {
-    let leaf = @arrow.Field::new("", FloatingPoint(precision))
+  for
+    element in [
+      @arrow.DataType::Integer(Int8),
+      FloatingPoint(Half),
+      FloatingPoint(Single),
+    ] {
+    let leaf = @arrow.Field::new("", element)
     let kind : @arrow.DataType = FixedSizeList(leaf, 0)
     let schema = @arrow.Schema::new([@arrow.Field::new("zero", kind)])
     let child = @arrow.ArrayData::new(leaf.data_type, 0L, buffers=[
@@ -170,7 +183,11 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     "half",
     FixedSizeList(@arrow.Field::new("", FloatingPoint(Half)), 2),
   )
-  for field in [fixed, double, half] {
+  let signed = @arrow.Field::new(
+    "signed",
+    FixedSizeList(@arrow.Field::new("", Integer(Int8)), 2),
+  )
+  for field in [fixed, double, half, signed] {
     let schema = @arrow.Schema::new([field])
     assert_eq(read_file(write_file(schema, [])).schema, schema)
     assert_eq(read_stream(write_stream(schema, [])).schema, schema)
@@ -191,6 +208,11 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     Struct([double]),
     List(half),
     Struct([half]),
+    List(signed),
+    Struct([signed]),
+    LargeList(signed),
+    List(@arrow.Field::new("struct", Struct([signed]))),
+    Struct([@arrow.Field::new("list", List(signed))]),
     List(@arrow.Field::new("struct", Struct([fixed]))),
     Struct([@arrow.Field::new("list", List(fixed))]),
     Map(
@@ -201,9 +223,24 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
       ),
       false,
     ),
+    Map(
+      @arrow.Field::new(
+        "entries",
+        Struct([@arrow.Field::new("key", Utf8, nullable=false), signed]),
+        nullable=false,
+      ),
+      false,
+    ),
     FixedSizeList(fixed, 1),
     FixedSizeList(half, 1),
+    FixedSizeList(signed, 1),
+    FixedSizeList(@arrow.Field::new("", Integer(UInt8)), 1),
+    FixedSizeList(@arrow.Field::new("", Integer(Int16)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int32)), 1),
+    FixedSizeList(@arrow.Field::new("", Integer(Int64)), 1),
+    FixedSizeList(@arrow.Field::new("", Integer(UInt16)), 1),
+    FixedSizeList(@arrow.Field::new("", Integer(UInt32)), 1),
+    FixedSizeList(@arrow.Field::new("", Integer(UInt64)), 1),
     FixedSizeList(@arrow.Field::new("", Dictionary(Int8, Utf8, false)), 1),
   ]
   for kind in unsupported {
@@ -220,6 +257,12 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
       (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
       is Err(@arrow.Unsupported(_)),
     )
+    assert_true(
+      (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.Unsupported(_)),
+    )
   }
 }
 
@@ -227,8 +270,20 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
 test "a top-level FixedSizeList does not admit nested FixedSizeList fields" {
   let float = @arrow.Field::new("item", FloatingPoint(Single))
   let fixed = @arrow.Field::new("vector", FixedSizeList(float, 2))
-  let nested = @arrow.Field::new("nested_vector", FixedSizeList(float, 1))
-  let kinds : Array[@arrow.DataType] = [Struct([nested]), List(nested)]
+  let nested = @arrow.Field::new(
+    "nested_vector",
+    FixedSizeList(float, 1),
+  )
+  let signed = @arrow.Field::new(
+    "nested_signed",
+    FixedSizeList(@arrow.Field::new("item", Integer(Int8)), 1),
+  )
+  let kinds : Array[@arrow.DataType] = [
+    Struct([nested]),
+    List(nested),
+    Struct([signed]),
+    List(signed),
+  ]
   for kind in kinds {
     let schema = @arrow.Schema::new([fixed, @arrow.Field::new("nested", kind)])
     assert_true(

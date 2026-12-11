@@ -19,18 +19,38 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     return writer_struct_list_fixture(name == "file-struct-list")
   }
   match name {
-    "fixed-size-list-half" => return writer_fixed_size_list_fixture(false, Half)
-    "file-fixed-size-list-half" => return writer_fixed_size_list_fixture(true, Half)
-    "fixed-size-list" => return writer_fixed_size_list_fixture(false, Single)
-    "file-fixed-size-list" => return writer_fixed_size_list_fixture(true, Single)
-    "fixed-size-list-double" => return writer_fixed_size_list_fixture(false, Double)
-    "file-fixed-size-list-double" => return writer_fixed_size_list_fixture(true, Double)
+    "fixed-size-list-half" =>
+      return writer_fixed_size_list_fixture(false, FloatingPoint(Half))
+    "file-fixed-size-list-half" =>
+      return writer_fixed_size_list_fixture(true, FloatingPoint(Half))
+    "fixed-size-list" =>
+      return writer_fixed_size_list_fixture(false, FloatingPoint(Single))
+    "file-fixed-size-list" =>
+      return writer_fixed_size_list_fixture(true, FloatingPoint(Single))
+    "fixed-size-list-double" =>
+      return writer_fixed_size_list_fixture(false, FloatingPoint(Double))
+    "file-fixed-size-list-double" =>
+      return writer_fixed_size_list_fixture(true, FloatingPoint(Double))
     "file-lz4-fixed-size-list-half" =>
-      return writer_fixed_size_list_fixture(true, Half, lz4=true)
+      return writer_fixed_size_list_fixture(true, FloatingPoint(Half), lz4=true)
     "file-lz4-fixed-size-list" =>
-      return writer_fixed_size_list_fixture(true, Single, lz4=true)
+      return writer_fixed_size_list_fixture(
+        true,
+        FloatingPoint(Single),
+        lz4=true,
+      )
     "file-lz4-fixed-size-list-double" =>
-      return writer_fixed_size_list_fixture(true, Double, lz4=true)
+      return writer_fixed_size_list_fixture(
+        true,
+        FloatingPoint(Double),
+        lz4=true,
+      )
+    "fixed-size-list-int8" =>
+      return writer_fixed_size_list_fixture(false, Integer(Int8))
+    "file-fixed-size-list-int8" =>
+      return writer_fixed_size_list_fixture(true, Integer(Int8))
+    "file-lz4-fixed-size-list-int8" =>
+      return writer_fixed_size_list_fixture(true, Integer(Int8), lz4=true)
     _ => ()
   }
   if name == "map" || name == "file-map" {
