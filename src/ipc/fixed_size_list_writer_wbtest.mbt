@@ -146,10 +146,12 @@ test "FixedSizeList width zero does not multiply or divide by its parent offset"
       child,
     ])
     let batch = @arrow.RecordBatch::new(schema, [parent])
-    for batches in [
-      read_stream(write_stream(schema, [batch])).batches,
-      read_file(write_file(schema, [batch])).batches,
-    ] {
+    for
+      batches in [
+        read_stream(write_stream(schema, [batch])).batches,
+        read_file(write_file(schema, [batch])).batches,
+        read_file(write_file_lz4(schema, [batch])).batches,
+      ] {
       assert_eq(batches[0].columns[0].children[0].length, 0L)
       assert_eq(batches[0].num_rows, 1L)
     }
@@ -172,10 +174,9 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     let schema = @arrow.Schema::new([field])
     assert_eq(read_file(write_file(schema, [])).schema, schema)
     assert_eq(read_stream(write_stream(schema, [])).schema, schema)
-    assert_true(
-      (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
-      is Err(@arrow.Unsupported(_)),
-    )
+    let compressed = read_file(write_file_lz4(schema, []))
+    assert_eq(compressed.schema, schema)
+    assert_eq(compressed.batches.length(), 0)
     assert_true(
       (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
         error => Err(error)
@@ -213,6 +214,10 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     )
     assert_true(
       (Ok(write_file(schema, [])) catch { error => Err(error) })
+      is Err(@arrow.Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
       is Err(@arrow.Unsupported(_)),
     )
   }

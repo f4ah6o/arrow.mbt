@@ -2,6 +2,7 @@
 fn writer_fixed_size_list_fixture(
   file : Bool,
   precision : @arrow.FloatPrecision,
+  lz4~ : Bool = false,
 ) -> Bytes raise @arrow.ArrowError {
   let child = @arrow.Field::new("", FloatingPoint(precision), metadata=[
     { key: b"tag", value: Some(b"first"), },
@@ -55,7 +56,9 @@ fn writer_fixed_size_list_fixture(
     batch.slice(1L, 3L),
     batch.slice(4L, 0L),
   ]
-  if file {
+  if lz4 {
+    @ipc.write_file_lz4(schema, batches)
+  } else if file {
     @ipc.write_file(schema, batches)
   } else {
     @ipc.write_stream(schema, batches)

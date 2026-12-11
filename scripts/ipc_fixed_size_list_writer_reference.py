@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Check Float16/Float32/Float64 FixedSizeList IPC writing with PyArrow and a DuckDB-Wasm Float32 capture."""
+"""Check Float16/Float32/Float64 FixedSizeList IPC and Feather V2 writing with PyArrow."""
 
 import argparse
+import io
 import math
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
+from pyarrow import feather
 
 from arrow_reference import PYARROW_VERSION
 from conformance import MOONC_VERSION, TARGETS, checked, health_check, invoke, written_payload
 from duckdb_wasm_reference import load_payload
+from ipc_lz4_file_reference import compare_buffers, compare_file, output
 from ipc_map_writer_reference import record_pairs
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
 from ipc_struct_writer_reference import encode
@@ -55,12 +58,15 @@ def sliced_fixture(precision):
     return schema, [batch.slice(1, 3), batch.slice(4, 0)]
 
 
-def verify_layout(message, nodes, buffers):
+def verify_layout(message, nodes, buffers, compressed):
     assert message.type == "record batch" and message.metadata_version == pa.ipc.MetadataVersion.V5
     metadata = SchemaBuffer(message.metadata)
     record = metadata.ref(metadata.root(), 2)
-    assert metadata.ref(record, 3) is None  # Uncompressed.
+    assert (metadata.ref(record, 3) is not None) == compressed
     assert record_pairs(metadata, record, 1) == nodes
+    if compressed:
+        # compare_buffers checks the descriptors, padding and decoded bytes.
+        return
     body = bytes(message.body)
     cursor = 0
     for (offset, size), data in zip(record_pairs(metadata, record, 2), buffers, strict=True):
@@ -91,7 +97,14 @@ def verify_types(payload, fmt, schema, expected_wire_schema):
             assert observed_precision == WIRE_PRECISION[expected.type.value_type]
 
 
-def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batches):
+def verify_sliced_values(batch):
+    first, hidden, last = batch.column(0).to_pylist()
+    assert first[0] == 0 and math.copysign(1, first[0]) == -1 and math.isnan(first[1])
+    assert hidden is None and last == [None, 3.0]
+    assert batch.column(1).to_pylist() == [[], None, []]
+
+
+def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batches, *, compressed=False):
     verify_types(payload, fmt, schema, expected_wire_schema)
     frames = payload[8:] if fmt == "file" else payload
     opener = pa.ipc.open_file if fmt == "file" else pa.ipc.open_stream
@@ -118,10 +131,7 @@ def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batc
         else:
             batch, empty = batches
             assert empty.num_rows == 0
-            first, hidden, last = batch.column(0).to_pylist()
-            assert first[0] == 0 and math.copysign(1, first[0]) == -1 and math.isnan(first[1])
-            assert hidden is None and last == [None, 3.0]
-            assert batch.column(1).to_pylist() == [[], None, []]
+            verify_sliced_values(batch)
             dtype, bits, _ = SLICED_VALUES[schema.field(0).type.value_type]
             float_bytes = struct.pack(f"<6{dtype}", *bits)
             layout = [
@@ -135,7 +145,38 @@ def verify_output(payload, fmt, schema, expected_wire_schema, fixture, with_batc
     schema_message = next(messages)
     assert schema_message.type == "schema" and schema_message.metadata_version == pa.ipc.MetadataVersion.V5
     for message, (nodes, buffers) in zip(messages, layout, strict=True):
-        verify_layout(message, nodes, buffers)
+        verify_layout(message, nodes, buffers, compressed)
+
+
+def verify_lz4_output(encoded, raw, schema, expected, with_batches):
+    kinds, _ = compare_buffers(encoded, raw)
+    verify_output(encoded, "file", schema, expected, "sliced", with_batches, compressed=True)
+    table = feather.read_table(io.BytesIO(encoded))
+    table.validate(full=True)
+    assert table.schema.equals(schema, check_metadata=True)
+    if with_batches:
+        assert {"raw", "empty"} <= kinds
+        verify_sliced_values(table)
+    else:
+        assert not kinds and table.num_rows == 0
+
+
+def verify_repeated_lz4(command, vector):
+    precision = vector.type.value_type
+    dtype, bits, _ = SLICED_VALUES[precision]
+    rows = 1024
+    # Repeat a null with nonzero hidden bits and a valid negative zero.
+    values = pa.Array.from_buffers(precision, 2 * rows, [
+        pa.py_buffer(b"\xaa" * (rows // 4)),
+        pa.py_buffer(struct.pack(f"<2{dtype}", bits[4], bits[0]) * rows),
+    ])
+    column = pa.Array.from_buffers(vector.type, rows, [None], children=[values])
+    schema = pa.schema([vector])
+    batch = pa.record_batch([column], schema=schema)
+    _, _, kinds, modes = compare_file(
+        command, encode("file", schema, [batch]), pa.Table.from_batches([batch]), [rows],
+    )
+    assert kinds == {"empty", "framed"} and modes == {"compressed"}
 
 
 def verify_routes(command, payload, source, schema, fixture, with_batches=True):
@@ -171,13 +212,22 @@ def verify(target, raw):
                                   "sliced", with_batches=bool(selected))
                 name = "file-fixed-size-list" if source == "file" else "fixed-size-list"
                 result = written_payload(invoke(command, "write", name + suffix))
-                verify_output(result, source, schema, wire_schema(encode(source, schema, []), source),
-                              "sliced", True)
+                schema_only = encode(source, schema, [])
+                expected = wire_schema(schema_only, source)
+                verify_output(result, source, schema, expected, "sliced", True)
+                if source == "file":
+                    name = "file-lz4-fixed-size-list" + suffix
+                    encoded = written_payload(invoke(command, "write", name))
+                    verify_lz4_output(encoded, result, schema, expected, True)
+                    verify_lz4_output(output(command, "file-lz4", schema_only),
+                                      output(command, "file", schema_only), schema, expected, False)
+            verify_repeated_lz4(command, schema.field(0))
 
         verify_routes(command, raw, "stream", vector_schema, "vector")
         verify_routes(command, encode("file", vector_schema, [vector]), "file", vector_schema, "vector")
         health_check(command)
-    print(f"{target}: Float16/Float32/Float64 FixedSizeList matches PyArrow; Float32 DuckDB-Wasm capture unchanged", flush=True)
+    print(f"{target}: Float16/Float32/Float64 FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
+          "Float32 DuckDB-Wasm capture unchanged", flush=True)
 
 
 def main():
