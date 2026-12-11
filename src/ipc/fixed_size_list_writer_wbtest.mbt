@@ -1,6 +1,16 @@
 ///|
 test "FixedSizeList writer budgets selected rows, values and all three aligned buffers" {
-  let leaf = @arrow.Field::new("", FloatingPoint(Single))
+  check_fixed_size_list_budget(false)
+  check_fixed_size_list_budget(true)
+}
+
+///|
+fn check_fixed_size_list_budget(double : Bool) -> Unit raise {
+  let leaf = @arrow.Field::new(
+    "",
+    FloatingPoint(if double { Double } else { Single }),
+  )
+  let body_limit = if double { 32 } else { 24 }
   let kind : @arrow.DataType = FixedSizeList(leaf, 1)
   let schema = @arrow.Schema::new([@arrow.Field::new("vector", kind)])
   let child = @arrow.ArrayData::new(
@@ -10,7 +20,11 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x17").view(), 5L),
     buffers=[
       @arrow.Buffer::new(
-        b"\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x00\x80\x45\x23\xc1\x7f\x00\x00\x80\x3f",
+        if double {
+          b"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x80\x45\x23\x01\x00\x00\x00\xf8\x7f\x00\x00\x00\x00\x00\x00\xf0\x3f"
+        } else {
+          b"\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x00\x80\x45\x23\xc1\x7f\x00\x00\x80\x3f"
+        },
       ).view(),
     ],
   )
@@ -27,16 +41,28 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
     max_values_per_batch: 4L,
     max_fields: 2,
     max_depth: 2,
-    max_body_bytes: 24,
+    max_body_bytes: body_limit,
   }
   // Two FieldNodes and three Buffer entries: parent validity, child validity,
-  // and eight child value bytes, including the NaN underneath the null parent.
+  // and eight or sixteen child value bytes, including the NaN underneath the null parent.
   assert_eq(
-    preflight_batch_size(batch.columns, 176, 24, IPC_RECORD_METADATA_BASE),
-    208L,
+    preflight_batch_size(
+      batch.columns,
+      176,
+      body_limit,
+      IPC_RECORD_METADATA_BASE,
+    ),
+    (184 + body_limit).to_int64(),
   )
   assert_true(
-    (Ok(preflight_batch_size(batch.columns, 175, 24, IPC_RECORD_METADATA_BASE)) catch {
+    (Ok(
+      preflight_batch_size(
+        batch.columns,
+        175,
+        body_limit,
+        IPC_RECORD_METADATA_BASE,
+      ),
+    ) catch {
       error => Err(error)
     })
     is Err(@arrow.LimitExceeded(_)),
@@ -66,7 +92,7 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
     )
     for
       tighter in [
-        { ..limits, max_body_bytes: 23, },
+        { ..limits, max_body_bytes: body_limit - 1, },
         { ..limits, max_values_per_batch: 3L, },
         { ..limits, max_rows: 1L, },
         { ..limits, max_fields: 1, },
@@ -89,7 +115,11 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
     assert_true(column.children[0].is_physically_null(1L))
     assert_eq(
       column.children[0].buffers[0].as_bytes_view(),
-      b"\x00\x00\x00\x80\x45\x23\xc1\x7f"[:],
+      if double {
+        b"\x00\x00\x00\x00\x00\x00\x00\x80\x45\x23\x01\x00\x00\x00\xf8\x7f"[:]
+      } else {
+        b"\x00\x00\x00\x80\x45\x23\xc1\x7f"[:]
+      },
     )
   }
 }
@@ -115,20 +145,30 @@ test "FixedSizeList width zero does not multiply or divide by its parent offset"
 test "FixedSizeList rejects unsupported placement, leaves and writer modes with no batches" {
   let float = @arrow.Field::new("", FloatingPoint(Single))
   let fixed = @arrow.Field::new("vector", FixedSizeList(float, 2))
-  let schema = @arrow.Schema::new([fixed])
-  assert_true(
-    (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
-    is Err(@arrow.Unsupported(_)),
+  let double = @arrow.Field::new(
+    "wide",
+    FixedSizeList(@arrow.Field::new("", FloatingPoint(Double)), 2),
   )
-  assert_true(
-    (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
-      error => Err(error)
-    })
-    is Err(@arrow.Unsupported(_)),
-  )
+  for field in [fixed, double] {
+    let schema = @arrow.Schema::new([field])
+    assert_eq(read_file(write_file(schema, [])).schema, schema)
+    assert_eq(read_stream(write_stream(schema, [])).schema, schema)
+    assert_true(
+      (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
+      is Err(@arrow.Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.Unsupported(_)),
+    )
+  }
   let unsupported : Array[@arrow.DataType] = [
     List(fixed),
     Struct([fixed]),
+    List(double),
+    Struct([double]),
     List(@arrow.Field::new("struct", Struct([fixed]))),
     Struct([@arrow.Field::new("list", List(fixed))]),
     Map(
@@ -140,7 +180,7 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
       false,
     ),
     FixedSizeList(fixed, 1),
-    FixedSizeList(@arrow.Field::new("", FloatingPoint(Double)), 1),
+    FixedSizeList(@arrow.Field::new("", FloatingPoint(Half)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int32)), 1),
     FixedSizeList(@arrow.Field::new("", Dictionary(Int8, Utf8, false)), 1),
   ]

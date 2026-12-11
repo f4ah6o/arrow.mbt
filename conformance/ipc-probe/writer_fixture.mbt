@@ -18,8 +18,11 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
   if name == "struct-list" || name == "file-struct-list" {
     return writer_struct_list_fixture(name == "file-struct-list")
   }
+  if name == "fixed-size-list-double" || name == "file-fixed-size-list-double" {
+    return writer_fixed_size_list_fixture(name == "file-fixed-size-list-double", true)
+  }
   if name == "fixed-size-list" || name == "file-fixed-size-list" {
-    return writer_fixed_size_list_fixture(name == "file-fixed-size-list")
+    return writer_fixed_size_list_fixture(name == "file-fixed-size-list", false)
   }
   if name == "map" || name == "file-map" {
     return writer_map_fixture(name == "file-map")
