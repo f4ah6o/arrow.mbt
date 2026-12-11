@@ -57,6 +57,8 @@ fn Lz4BatchBudget::column(
   }
   self.buffer(validity, raw_limit)
   match kind {
+    FixedSizeList(_, width) =>
+      self.column(fixed_size_list_child(column, width), raw_limit)
     List(_) => {
       self.buffer((rows + 1L) * 4L, raw_limit)
       let (first, selected) = list_child_range(column)

@@ -25,6 +25,12 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
     "file-fixed-size-list" => return writer_fixed_size_list_fixture(true, Single)
     "fixed-size-list-double" => return writer_fixed_size_list_fixture(false, Double)
     "file-fixed-size-list-double" => return writer_fixed_size_list_fixture(true, Double)
+    "file-lz4-fixed-size-list-half" =>
+      return writer_fixed_size_list_fixture(true, Half, lz4=true)
+    "file-lz4-fixed-size-list" =>
+      return writer_fixed_size_list_fixture(true, Single, lz4=true)
+    "file-lz4-fixed-size-list-double" =>
+      return writer_fixed_size_list_fixture(true, Double, lz4=true)
     _ => ()
   }
   if name == "map" || name == "file-map" {

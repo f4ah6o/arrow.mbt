@@ -156,6 +156,7 @@ fn WireBytes::finish_file(
 /// Supports the scalar types of `write_file` except BinaryView and Utf8View,
 /// as top-level fields, as elements of a top-level List, or as immediate
 /// members of a top-level Struct or a Struct inside a top-level List.
+/// Top-level FixedSizeList columns support immediate Float16, Float32 or Float64 elements.
 /// Nonempty buffers are stored raw when a frame would not make them smaller.
 /// Both the encoded File and its equivalent uncompressed File are limited
 /// to 64 MiB. Staged compression buffers are bounded together with the bytes
@@ -184,6 +185,7 @@ fn write_lz4_file(
 ) -> Bytes raise @arrow.ArrowError {
   for field in schema.fields {
     match field.data_type {
+      FixedSizeList(_, _) => ()
       List({ data_type: Struct(_), .. }) => ()
       List(element) => ignore(write_type_tag(element.data_type))
       Struct(members) =>
@@ -193,7 +195,7 @@ fn write_lz4_file(
       scalar => ignore(write_type_tag(scalar))
     }
   }
-  check_writer_schema(schema, limits)
+  check_writer_schema(schema, limits, allow_fixed_size_list=true)
   if 1L + batches.length().to_int64() > limits.max_messages.to_int64() {
     raise @arrow.LimitExceeded("IPC writer message limit")
   }
