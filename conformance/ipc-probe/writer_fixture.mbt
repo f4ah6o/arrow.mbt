@@ -27,6 +27,20 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
   if name == "struct-list" || name == "file-struct-list" {
     return writer_struct_list_fixture(name == "file-struct-list")
   }
+  if name == "struct-large-list" || name == "file-struct-large-list" {
+    return writer_struct_list_fixture(
+      name == "file-struct-large-list",
+      large=true,
+    )
+  }
+  if name == "struct-large-list-schema" ||
+    name == "file-struct-large-list-schema" {
+    return writer_struct_list_fixture(
+      name == "file-struct-large-list-schema",
+      large=true,
+      schema_only=true,
+    )
+  }
   for
     (suffix, element) in [
       ("-int8", @arrow.DataType::Integer(Int8)),

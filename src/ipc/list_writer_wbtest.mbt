@@ -269,13 +269,11 @@ test "LargeList writer retains Int64 child ranges and enforces exact body and va
 }
 
 ///|
-test "LargeList File and Stream enforce the body limit on sibling Utf8 dictionaries" {
+fn large_list_dictionary_sibling_batch(
+  nested : Bool,
+) -> @arrow.RecordBatch raise @arrow.ArrowError {
   let list : @arrow.DataType = LargeList(@arrow.Field::new("item", Null))
   let dictionary : @arrow.DataType = Dictionary(Int8, Utf8, false)
-  let schema = @arrow.Schema::new([
-    @arrow.Field::new("list", list),
-    @arrow.Field::new("category", dictionary),
-  ])
   let column = @arrow.ArrayData::new(
     list,
     1L,
@@ -286,28 +284,64 @@ test "LargeList File and Stream enforce the body limit on sibling Utf8 dictionar
     ],
     children=[@arrow.ArrayData::new(Null, 1L)],
   )
-  let label = "seventeen letters"
+  let column = if nested {
+    @arrow.ArrayData::new(Struct([@arrow.Field::new("list", list)]), 1L, children=[
+      column,
+    ])
+  } else {
+    column
+  }
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("data", column.data_type),
+    @arrow.Field::new("category", dictionary),
+  ])
   let builder = @arrow.ArrayBuilder::new(Utf8)
-  builder.append(Some(@arrow.Text(label)))
+  builder.append(Some(@arrow.Text("seventeen letters")))
   let categories = @arrow.ArrayData::new(
     dictionary,
     1L,
     buffers=[@arrow.Buffer::new(b"\x00").view()],
     dictionary=builder.finish(),
   )
-  let batch = @arrow.RecordBatch::new(schema, [column, categories])
+  @arrow.RecordBatch::new(schema, [column, categories])
+}
+
+///|
+test "LargeList File and Stream enforce the body limit on sibling Utf8 dictionaries" {
   // The record uses 16 bytes of list offsets and 8 bytes of padded indices.
   // The dictionary uses 8 bytes of Utf8 offsets and 24 bytes of padded data.
   let limits = { ..ReadLimits::default(), max_body_bytes: 32, }
-  for file in [false, true] {
-    let write = fn(limits : ReadLimits) -> Bytes raise @arrow.ArrowError {
+  for
+    (file, nested) in [
+      (false, false),
+      (true, false),
+      (false, true),
+      (true, true),
+    ] {
+    let batch = large_list_dictionary_sibling_batch(nested)
+    let schema = batch.schema
+    let write = fn(
+      limits : ReadLimits,
+      output_limit : Int32,
+    ) -> Bytes raise @arrow.ArrowError {
       if file {
-        write_file_with_limits(schema, [batch], [], limits)
+        write_file_with_limits(schema, [batch], [], limits, output_limit~)
       } else {
-        write_stream_with_limits(schema, [batch], limits, emit_deltas=false)
+        write_stream_with_limits(
+          schema,
+          [batch],
+          limits,
+          emit_deltas=false,
+          output_limit~,
+        )
       }
     }
-    let bytes = write(limits)
+    let bytes = write(limits, IPC_WRITE_MAX_BYTES)
+    assert_eq(write(limits, bytes.length()), bytes)
+    assert_true(
+      (Ok(write(limits, bytes.length() - 1)) catch { error => Err(error) })
+      is Err(LimitExceeded(_)),
+    )
     let input = @arrow.Buffer::new(bytes).view()
     let mut offset = if file { 8 } else { 0 }
     for (kind, body_size) in [(1L, 0), (2L, 32), (3L, 24)] {
@@ -322,8 +356,13 @@ test "LargeList File and Stream enforce the body limit on sibling Utf8 dictionar
     }
     assert_eq(data.batches.length(), 1)
     let values = data.batches[0].columns[1].dictionary.unwrap()
-    assert_eq(@arrow.StringArray::new(values).get(0L), Some(label))
-    let result = Ok(write({ ..limits, max_body_bytes: 31, })) catch {
+    assert_eq(
+      @arrow.StringArray::new(values).get(0L),
+      Some("seventeen letters"),
+    )
+    let result = Ok(
+      write({ ..limits, max_body_bytes: 31, }, IPC_WRITE_MAX_BYTES),
+    ) catch {
       error => Err(error)
     }
     assert_true(result is Err(LimitExceeded(_)))
@@ -343,7 +382,7 @@ test "LargeList writer rejects unsupported schemas in all writer modes" {
     is Err(Unsupported(_)),
   )
   let unsupported : Array[@arrow.DataType] = [
-    Struct([wide]),
+    Struct([@arrow.Field::new("inner", Struct([wide]))]),
     List(wide),
     FixedSizeList(wide, 1),
     LargeList(wide),

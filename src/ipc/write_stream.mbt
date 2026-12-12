@@ -99,6 +99,19 @@ fn has_writer_fixed_size_list(schema : @arrow.Schema) -> Bool {
 }
 
 ///|
+fn has_writer_struct_large_list(schema : @arrow.Schema) -> Bool {
+  schema.fields
+  .iter()
+  .any(field => {
+    match field.data_type {
+      Struct(members) =>
+        members.iter().any(child => child.data_type is LargeList(_))
+      _ => false
+    }
+  })
+}
+
+///|
 fn fixed_size_list_child(
   column : @arrow.ArrayData,
   width : Int32,
@@ -334,7 +347,9 @@ fn WireBytes::write_batch_frame(
         | LargeList(_)
         | Map(_, _) => true
         Struct(members) =>
-          members.iter().any(child => child.data_type is List(_))
+          members
+          .iter()
+          .any(child => child.data_type is (List(_) | LargeList(_)))
         _ => false
       }
     }) {
@@ -556,10 +571,11 @@ fn check_writer_batch(
           column.children.length().to_int64(),
         )
         for child in column.children {
-          if child.data_type is List(_) {
+          if child.data_type is (List(_) | LargeList(_)) {
             // Apply the Struct view before reading the child's offsets.
             let list = child.slice(column.offset, rows)
-            let (first, length) = list_child_range(list)
+            let width = if child.data_type is LargeList(_) { 8 } else { 4 }
+            let (first, length) = list_child_range(list, width~)
             let leaf = list.children[0].slice(first, length)
             values_left = writer_remaining_values(values_left, leaf.length, 1L)
           }
@@ -608,7 +624,11 @@ fn WireBytes::write_batches(
 ) -> WrittenBlocks raise @arrow.ArrowError {
   let fixed_size_list = has_writer_fixed_size_list(schema)
   let int64_dictionaries = has_int64_writer_dictionaries(schema)
-  let preflight = nested_dictionaries || fixed_size_list || int64_dictionaries
+  let struct_large_list = !emit_deltas && has_writer_struct_large_list(schema)
+  let preflight = nested_dictionaries ||
+    fixed_size_list ||
+    int64_dictionaries ||
+    struct_large_list
   let has_views = schema.fields
     .iter()
     .any(field => field.data_type is (BinaryView | Utf8View))
@@ -623,6 +643,7 @@ fn WireBytes::write_batches(
     nested_dictionaries~,
     allow_fixed_size_list=!emit_deltas,
     allow_large_list=!emit_deltas,
+    allow_struct_large_list=!emit_deltas,
   )
   if emit_deltas && int64_dictionaries {
     raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
@@ -637,6 +658,7 @@ fn WireBytes::write_batches(
   // The Stream prefix already excludes the end marker for preflighted writes.
   let reserved_suffix = if fixed_size_list ||
     int64_dictionaries ||
+    struct_large_list ||
     (nested_dictionaries && has_list_element_writer_dictionaries(schema)) {
     Some(0)
   } else {
@@ -751,10 +773,10 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// Supports Null, Boolean, numeric, temporal, binary and UTF-8 scalar columns,
 /// including top-level BinaryView and Utf8View. Top-level standard List and Struct may
 /// contain scalar leaves, including List of scalar Struct and Struct with
-/// scalar or standard List-of-scalar members.
-/// Top-level LargeList columns support the same immediate scalar elements
-/// as standard List, with normalized little-endian Int64 offsets. LargeList
-/// is top-level only, and its element cannot be a dictionary or a View.
+/// scalar, standard List-of-scalar or LargeList-of-scalar members.
+/// LargeList is supported as a top-level column or a direct member of a
+/// top-level Struct. Its elements are the same scalars as in standard List,
+/// with normalized little-endian Int64 offsets for the LargeList itself.
 /// Top-level Map columns use Utf8 keys and these same scalar value types.
 /// Their entries and keys must be physically non-null.
 /// Top-level FixedSizeList columns support immediate signed and unsigned
@@ -786,7 +808,8 @@ pub fn write_stream(
 /// only the appended values when the default reader can merge them within
 /// its cumulative copy budget. Other changes emit full replacements.
 /// Returns Unsupported for top-level BinaryView, Utf8View, FixedSizeList,
-/// LargeList or signed Int64 dictionaries, even without batches.
+/// LargeList or signed Int64 dictionaries, even without batches. A LargeList
+/// member of a top-level Struct also returns Unsupported.
 pub fn write_stream_with_dictionary_deltas(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],
@@ -813,6 +836,7 @@ fn write_stream_with_limits(
   // Keep the end marker within the preflight budget.
   let prefix = if has_writer_fixed_size_list(schema) ||
     has_int64_writer_dictionaries(schema) ||
+    (!emit_deltas && has_writer_struct_large_list(schema)) ||
     (nested_dictionaries && has_list_element_writer_dictionaries(schema)) {
     { ..output, limit: output_limit.max(0) - 8, }
   } else if nested_dictionaries {

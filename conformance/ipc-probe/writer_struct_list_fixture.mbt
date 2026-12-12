@@ -1,5 +1,24 @@
 ///|
-fn writer_struct_list_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
+fn writer_struct_list_offsets(
+  values : ReadOnlyArray[Byte],
+  width : Int32,
+) -> @arrow.BufferView {
+  let bytes = []
+  for value in values {
+    bytes.push(value)
+    for _ in 1..<width {
+      bytes.push(0)
+    }
+  }
+  @arrow.Buffer::new(Bytes::from_array(bytes[:])).view()
+}
+
+///|
+fn writer_struct_list_fixture(
+  file : Bool,
+  large~ : Bool = false,
+  schema_only~ : Bool = false,
+) -> Bytes raise @arrow.ArrowError {
   let number = @arrow.Field::new("要素", Integer(Int8), metadata=[
     { key: b"tag", value: Some(b"first"), },
     { key: b"tag", value: Some(b""), },
@@ -7,10 +26,20 @@ fn writer_struct_list_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
   let text = @arrow.Field::new("text", LargeUtf8, nullable=false, metadata=[
     { key: b"\xff", value: Some(b"a\x00b"), },
   ])
-  let numbers = @arrow.Field::new("numbers", List(number), metadata=[
+  let numbers_type : @arrow.DataType = if large {
+    LargeList(number)
+  } else {
+    List(number)
+  }
+  let numbers = @arrow.Field::new("numbers", numbers_type, metadata=[
     { key: b"member", value: Some(b"list"), },
   ])
-  let labels = @arrow.Field::new("labels", List(text))
+  let labels_type : @arrow.DataType = if large {
+    LargeList(text)
+  } else {
+    List(text)
+  }
+  let labels = @arrow.Field::new("labels", labels_type)
   let code = @arrow.Field::new("code", Integer(Int8), nullable=false)
   let kind : @arrow.DataType = Struct([numbers, code, labels])
   let schema = @arrow.Schema::new(
@@ -21,6 +50,13 @@ fn writer_struct_list_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
     ],
     metadata=[{ key: b"schema", value: Some(b""), }],
   )
+  if schema_only {
+    return if file {
+      @ipc.write_file(schema, [])
+    } else {
+      @ipc.write_stream(schema, [])
+    }
+  }
   // The selected Struct, List members and scalar leaves all start at
   // different physical offsets. The two Lists select different leaf ranges.
   let numbers_data = @arrow.ArrayData::new(
@@ -39,25 +75,18 @@ fn writer_struct_list_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
     Some(Text("tail")),
     Some(Text("after")),
   ]).slice(1L, 7L)
+  let width = if large { 8 } else { 4 }
   let numbers_list = @arrow.ArrayData::new(
     numbers.data_type,
     7L,
-    buffers=[
-      @arrow.Buffer::new(
-        b"\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\x06\x00\x00\x00\x07\x00\x00\x00",
-      ).view(),
-    ],
+    buffers=[writer_struct_list_offsets([0, 1, 2, 4, 5, 6, 6, 7], width)],
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x6f").view(), 7L),
     children=[numbers_data],
   ).slice(1L, 6L)
   let labels_list = @arrow.ArrayData::new(
     labels.data_type,
     8L,
-    buffers=[
-      @arrow.Buffer::new(
-        b"\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\x07\x00\x00\x00",
-      ).view(),
-    ],
+    buffers=[writer_struct_list_offsets([0, 1, 2, 3, 4, 5, 5, 6, 7], width)],
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\xbf").view(), 8L),
     children=[labels_data],
   ).slice(2L, 6L)

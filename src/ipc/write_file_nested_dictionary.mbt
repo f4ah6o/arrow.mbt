@@ -13,6 +13,7 @@ fn write_file_preflighted(
     nested_dictionaries~,
     allow_fixed_size_list=true,
     allow_large_list=true,
+    allow_struct_large_list=true,
   )
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_count = if batches.is_empty() { 0 } else { fields.length() }
@@ -25,6 +26,7 @@ fn write_file_preflighted(
   let file_end = 8 + 10 // EOS and trailer.
   let bound_metadata = has_writer_fixed_size_list(schema) ||
     has_int64_writer_dictionaries(schema) ||
+    has_writer_struct_large_list(schema) ||
     has_list_element_writer_dictionaries(schema)
   let reserved_suffix = if bound_metadata { Some(file_end) } else { None }
   output.write_schema_frame(schema, limits, nested_ids~, reserved_suffix?)
