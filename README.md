@@ -30,8 +30,8 @@ ZSTD は各フレームのウィンドウを 128 MiB に制限する。 [LZ4 の
 
 `f4ah6o/arrow/ipc` の `write_stream(schema, batches)` と `write_file(schema, batches)` は、非圧縮の IPC V5 を各形式のバイト列として返す。
 Null、Boolean、整数、Float16/32/64、Decimal32/64/128/256、日時・期間、固定幅バイナリ、Binary、Utf8 と各 large 型に対応する。
-非圧縮の File と Stream は、トップレベルの `FixedSizeList<Int8>`、`FixedSizeList<Float16>`、`FixedSizeList<Float32>`、`FixedSizeList<Float64>` に対応する。幅0、空の子フィールド名、親と子の NULL を保持する。
-ネストした FixedSizeList、Int8・Float16・Float32・Float64 以外の要素を持つ FixedSizeList、辞書差分 Writer での FixedSizeList は、バッチがなくても `Unsupported` になる。
+非圧縮の File と Stream は、トップレベルの `FixedSizeList<Int8>`、`FixedSizeList<UInt8>`、`FixedSizeList<Float16>`、`FixedSizeList<Float32>`、`FixedSizeList<Float64>` に対応する。幅0、空の子フィールド名、親と子の NULL を保持する。
+ネストした FixedSizeList、Int8・UInt8・Float16・Float32・Float64 以外の要素を持つ FixedSizeList、辞書差分 Writer での FixedSizeList は、バッチがなくても `Unsupported` になる。
 非圧縮の File と Stream は、トップレベルの BinaryView と Utf8View に対応する。
 12 バイト以下の値は 16 バイトの記述子に格納し、それより長い値は選択した行のデータだけを列ごとに 1 個のバッファに詰め直す。
 ネストした View、辞書の値としての View、LZ4 Writer の View は未対応。 [View Writer の設計](ARCHITECTURE.md#arrow-030-の-view-writer)
@@ -60,7 +60,7 @@ DuckDB-Wasm `1.33.1-dev124.0` のブラウザー版で `insertArrowFromIPCStream
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
 `write_file_lz4(schema, batches)` は、View 以外の対応済みスカラー列を Feather V2 互換の IPC File に書き出す。
 同じスカラー型を使うトップレベルの標準 `List<scalar>`、`Struct<scalar…>`、`List<Struct<scalar…>>` 列にも対応する。
-トップレベルの `FixedSizeList` 列は、直下の要素が Int8・Float16・Float32・Float64 の場合に対応する。幅ゼロも指定できる。
+トップレベルの `FixedSizeList` 列は、直下の要素が Int8・UInt8・Float16・Float32・Float64 の場合に対応する。幅ゼロも指定できる。
 トップレベルの Struct の直下にはスカラー型のフィールドを指定する。
 List、Struct、FixedSizeList の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
 バッファごとに LZ4 フレームと元のバイト列のうち小さい方を格納する。

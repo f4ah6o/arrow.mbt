@@ -3,6 +3,7 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
   for
     element in [
       @arrow.DataType::Integer(Int8),
+      Integer(UInt8),
       FloatingPoint(Half),
       FloatingPoint(Single),
       FloatingPoint(Double),
@@ -16,6 +17,7 @@ fn check_fixed_size_list_budget(element : @arrow.DataType) -> Unit raise {
   let leaf = @arrow.Field::new("", element)
   let (body_limit, values, selected_values) = match element {
     Integer(Int8) => (24, b"\x01\x02\x80\xad\x7f", b"\x80\xad\x7f")
+    Integer(UInt8) => (24, b"\x01\x02\x00\x80\xff", b"\x00\x80\xff")
     FloatingPoint(Half) =>
       (
         24,
@@ -146,6 +148,7 @@ test "FixedSizeList width zero does not multiply or divide by its parent offset"
   for
     element in [
       @arrow.DataType::Integer(Int8),
+      Integer(UInt8),
       FloatingPoint(Half),
       FloatingPoint(Single),
     ] {
@@ -187,7 +190,11 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     "signed",
     FixedSizeList(@arrow.Field::new("", Integer(Int8)), 2),
   )
-  for field in [fixed, double, half, signed] {
+  let unsigned = @arrow.Field::new(
+    "unsigned",
+    FixedSizeList(@arrow.Field::new("", Integer(UInt8)), 2),
+  )
+  for field in [fixed, double, half, signed, unsigned] {
     let schema = @arrow.Schema::new([field])
     assert_eq(read_file(write_file(schema, [])).schema, schema)
     assert_eq(read_stream(write_stream(schema, [])).schema, schema)
@@ -210,6 +217,8 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     Struct([half]),
     List(signed),
     Struct([signed]),
+    List(unsigned),
+    Struct([unsigned]),
     LargeList(signed),
     List(@arrow.Field::new("struct", Struct([signed]))),
     Struct([@arrow.Field::new("list", List(signed))]),
@@ -234,11 +243,11 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     FixedSizeList(fixed, 1),
     FixedSizeList(half, 1),
     FixedSizeList(signed, 1),
-    FixedSizeList(@arrow.Field::new("", Integer(UInt8)), 1),
+    FixedSizeList(unsigned, 1),
+    FixedSizeList(@arrow.Field::new("", Integer(UInt16)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int16)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int32)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int64)), 1),
-    FixedSizeList(@arrow.Field::new("", Integer(UInt16)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(UInt32)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(UInt64)), 1),
     FixedSizeList(@arrow.Field::new("", Dictionary(Int8, Utf8, false)), 1),
