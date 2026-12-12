@@ -167,6 +167,11 @@ fn WireBytes::finish_file(
 /// offsets respectively, with one zero offset for a zero-row batch.
 /// Top-level FixedSizeList columns support immediate signed and unsigned
 /// 8-, 16-, 32- and 64-bit integer elements and Float16, Float32 and Float64.
+/// Top-level Map columns support Utf8 keys and the same scalar value types
+/// as ordinary Map columns. The writer preserves keys_sorted and the entries,
+/// key and value field definitions. Signed 32-bit Map offsets are rebased to zero.
+/// Selected entries and keys must be physically non-null, including those
+/// under null Map rows. Map and value validity are preserved independently.
 /// Nonempty buffers are stored raw when a frame would not make them smaller.
 /// Both the encoded File and its equivalent uncompressed File are limited
 /// to 64 MiB. Staged compression buffers are bounded together with the bytes
@@ -197,7 +202,7 @@ fn write_lz4_file(
     match field.data_type {
       FixedSizeList(_, _) => ()
       // The shared schema check validates the supported children and counts them.
-      List({ data_type: Struct(_), .. }) | Struct(_) => ()
+      List({ data_type: Struct(_), .. }) | Struct(_) | Map(_, _) => ()
       List(element) | LargeList(element) =>
         ignore(write_type_tag(element.data_type))
       scalar => ignore(write_type_tag(scalar))

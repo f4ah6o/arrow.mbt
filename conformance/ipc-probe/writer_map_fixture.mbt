@@ -1,5 +1,5 @@
 ///|
-fn writer_map_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
+fn writer_map_fixture(name : String) -> Bytes raise @arrow.ArrowError {
   let key = @arrow.Field::new("鍵", Utf8, nullable=false, metadata=[
     { key: b"tag", value: Some(b"first"), },
     { key: b"tag", value: Some(b""), },
@@ -27,7 +27,7 @@ fn writer_map_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
     Some(Text("before 4")),
     Some(Text("")),
     Some(Text("日本語")),
-    Some(Text("hidden")),
+    Some(Text("hidden".repeat(32))),
     Some(Text("z")),
     Some(Text("after")),
   ]).slice(2L, 8L)
@@ -59,9 +59,9 @@ fn writer_map_fixture(file : Bool) -> Bytes raise @arrow.ArrowError {
     batch.slice(3L, 0L),
     no_offsets,
   ]
-  if file {
-    @ipc.write_file(schema, batches)
-  } else {
-    @ipc.write_stream(schema, batches)
+  match name {
+    "file-lz4-map" => @ipc.write_file_lz4(schema, batches)
+    "file-map" => @ipc.write_file(schema, batches)
+    _ => @ipc.write_stream(schema, batches)
   }
 }

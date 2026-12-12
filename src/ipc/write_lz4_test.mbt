@@ -49,7 +49,7 @@ test "LZ4 file writer rejects unsupported nested, dictionary and view schemas wi
     Struct([@arrow.Field::new("string view", Utf8View)]),
     Struct([@arrow.Field::new("binary view", BinaryView)]),
     Struct([@arrow.Field::new("dictionary", Dictionary(Int8, Utf8, false))]),
-    map,
+    List(@arrow.Field::new("map", map)),
     Dictionary(Int8, Utf8, false),
     Utf8View,
     BinaryView,
@@ -73,6 +73,44 @@ test "LZ4 file writer rejects unsupported nested, dictionary and view schemas wi
     assert_true(
       (Ok(@ipc.write_file_lz4(schema, [])) catch { error => Err(error) })
       is Err(Unsupported("IPC writer type")),
+    )
+  }
+}
+
+///|
+test "LZ4 Map schema requires Utf8 keys and supported scalar values" {
+  let key = @arrow.Field::new("key", Utf8, nullable=false)
+  let value = @arrow.Field::new("value", Utf8)
+  let entries = @arrow.Field::new(
+    "entries",
+    Struct([key, value]),
+    nullable=false,
+  )
+  let map : @arrow.DataType = Map(entries, false)
+  let kinds : ReadOnlyArray[(@arrow.DataType, @arrow.DataType)] = [
+    (LargeUtf8, Utf8),
+    (Integer(Int32), Utf8),
+    (Utf8, map),
+    (Utf8, List(value)),
+    (Utf8, Utf8View),
+    (Utf8, BinaryView),
+    (Utf8, Dictionary(Int8, Utf8, false)),
+  ]
+  for (key_type, value_type) in kinds {
+    let entries = @arrow.Field::new(
+      "entries",
+      Struct([
+        @arrow.Field::new("key", key_type, nullable=false),
+        @arrow.Field::new("value", value_type),
+      ]),
+      nullable=false,
+    )
+    let schema = @arrow.Schema::new([
+      @arrow.Field::new("map", Map(entries, false)),
+    ])
+    assert_true(
+      (Ok(@ipc.write_file_lz4(schema, [])) catch { error => Err(error) })
+      is Err(Unsupported(_)),
     )
   }
 }

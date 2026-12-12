@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate LZ4 File and Feather V2 for scalar, List, LargeList and Struct columns."""
+"""Gate LZ4 File and Feather V2 for scalar, List, LargeList, Struct and Map columns."""
 
 import argparse
 import hashlib
@@ -18,6 +18,8 @@ from duckdb_wasm_reference import load_payload
 from ipc_list_struct_writer_reference import duckdb_fixture, pyarrow_fixture
 from ipc_list_writer_reference import direct_large_list_fixture
 from ipc_lz4_file_reference import compare_buffers, output, record_bodies, require
+from ipc_map_writer_reference import duckdb_fixture as duckdb_map_fixture
+from ipc_map_writer_reference import pyarrow_fixture as map_fixture, verify_map_schema
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
 from ipc_struct_list_writer_reference import duckdb_fixture as duckdb_struct_list_fixture
 from ipc_struct_list_writer_reference import pyarrow_fixture as struct_list_fixture
@@ -369,6 +371,49 @@ def verify_struct_list_members(command):
                     schema, [], expected_wire, footer_metadata(source))
 
 
+def verify_maps(command):
+    stream, schema, batches = duckdb_map_fixture()
+    raw = output(command, "stream-to-file", stream)
+    compressed = output(command, "stream-to-file-lz4", stream)
+    kinds = verify_file(command, compressed, raw, schema, batches, wire_schema(stream, "stream"), [])
+    require("raw" in kinds, "expected DuckDB-Wasm Map to use raw fallback")
+    verify_map_schema(compressed, "file", sorted_keys=False)
+
+    schema, batches = map_fixture()
+    source = make_file(schema, batches)
+    require_frames(source)
+    with pa.ipc.open_file(source) as reader:
+        # PyArrow normalizes the Map child names in its in-memory schema.
+        projected = reader.schema
+        read_batches = [reader.get_batch(i) for i in range(reader.num_record_batches)]
+    expected_wire = wire_schema(source, "file")
+    compressed = output(command, "file-lz4", source)
+    raw = output(command, "file", source)
+    kinds = verify_file(command, compressed, raw, projected, read_batches,
+                        expected_wire, footer_metadata(source))
+    require(kinds == {"empty", "raw", "framed"}, "expected all Map buffer storage kinds")
+    verify_map_schema(compressed, "file", sorted_keys=True)
+
+    # The direct fixture offsets the Map, entries, keys and values
+    # independently and uses a custom entries field name and metadata.
+    expected_wire["fields"][0]["children"][0].update(
+        name="組", metadata=[["656e7472696573", "fe"]],
+    )
+    compressed = written_payload(invoke(command, "write", "file-lz4-map"))
+    raw = written_payload(invoke(command, "write", "file-map"))
+    kinds = verify_file(command, compressed, raw, projected, read_batches, expected_wire, [])
+    require(kinds == {"empty", "raw", "framed"},
+            "direct Map needs empty buffers, raw fallback and LZ4 frames")
+    verify_map_schema(compressed, "file", sorted_keys=True)
+
+    required_value = pa.field("value", pa.bool_(), nullable=False)
+    schema = pa.schema([pa.field("items", pa.map_(pa.string(), required_value))])
+    source = make_file(schema, [])
+    compressed = output(command, "file-lz4", source)
+    require(compressed == output(command, "file", source), "schema-only Map File differs")
+    verify_map_schema(compressed, "file", sorted_keys=False, nullable_value=False)
+
+
 def verify(target):
     with TemporaryDirectory(prefix="arrow-ipc-lz4-list-struct-") as work:
         command = build_probe(Path(work), target, name="ipc")
@@ -413,6 +458,7 @@ def verify(target):
         verify_large_list(command)
         struct_compressed, struct_raw = verify_scalar_structs(command)
         verify_struct_list_members(command)
+        verify_maps(command)
     print(f"{target}: 688-byte DuckDB Stream, sliced masks, PyArrow IPC File and Feather V2 "
           f"both directions, synthetic {len(compressed)}/{len(raw)} bytes ({len(compressed) / len(raw):.2%})",
           flush=True)
@@ -423,6 +469,7 @@ def verify(target):
           f"49,618-byte Struct + List Feather; {struct_compressed}/{struct_raw} output bytes", flush=True)
     print(f"{target}: DuckDB-Wasm Struct<List>, sliced Struct<LargeList> and mixed List widths "
           "match PyArrow IPC File and Feather V2", flush=True)
+    print(f"{target}: DuckDB-Wasm and sliced Map match PyArrow IPC File and Feather V2", flush=True)
 
 
 if __name__ == "__main__":

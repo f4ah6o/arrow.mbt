@@ -79,8 +79,8 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
       return writer_fixed_size_list_fixture(true, element, lz4=true)
     }
   }
-  if name == "map" || name == "file-map" {
-    return writer_map_fixture(name == "file-map")
+  if name == "map" || name == "file-map" || name == "file-lz4-map" {
+    return writer_map_fixture(name)
   }
   if name == "list-struct" ||
     name == "file-list-struct" ||

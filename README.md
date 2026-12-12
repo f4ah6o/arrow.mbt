@@ -62,7 +62,8 @@ File はフッターの索引を備え、必要に応じてスキーマとは別
 同じスカラー型を使うトップレベルの標準 `List<scalar>`、`LargeList<scalar>`、`Struct<scalar…>`、`List<Struct<scalar…>>` 列にも対応する。
 トップレベルの `FixedSizeList` 列は、直下の要素が 8・16・32・64 ビットの符号付き・符号なし整数、または Float16・Float32・Float64 の場合に対応する。幅ゼロも指定できる。
 トップレベルの Struct の直下には、同じスカラー型のフィールドと、そのスカラー型を要素とする `List`・`LargeList` を混在させられる。
-List、LargeList、Struct、FixedSizeList の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
+トップレベルの標準 `Map<Utf8, scalar>` にも対応する。Map のオフセットは選択した entries の範囲に合わせて符号付き 32 ビットのゼロ起点に振り直す。
+List、LargeList、Struct、FixedSizeList、Map の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
 バッファごとに LZ4 フレームと元のバイト列のうち小さい方を格納する。
 圧縮後の File と、全レコードを非圧縮で格納した場合の File は、どちらも 64 MiB まで。
 レコードのバッファを確保する前に、ヘッダーからトレーラーまでの非圧縮換算サイズを全バッチ分検査する。
@@ -128,6 +129,7 @@ PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC S
 `python scripts/ipc_struct_list_writer_reference.py` は、Struct 直下の List と LargeList について同じ 4 経路と直接出力を検証し、NULL に隠れた物理バッファも照合する。
 `python scripts/ipc_lz4_list_struct_reference.py` は、スライスした `LargeList<Utf8>` の直接出力と PyArrow 由来の LZ4 File の書き戻しを検証し、非圧縮 File の全レコードバッファと照合する。
 同スクリプトは、DuckDB-Wasm 由来の `Struct<List>` と、`LargeList` 単独または `List` と混在する Struct の LZ4 出力を、PyArrow の IPC・Feather リーダーと物理バッファで検証する。
+同スクリプトは、DuckDB-Wasm の Map Stream、MoonBit が直接生成したスライス、PyArrow の LZ4 File からの Map 出力も検証する。PyArrow の IPC・Feather リーダーで読み、LZ4 フレームと非圧縮のまま格納したバッファを通常の File と照合する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
 Parquet 由来の `List<Dictionary<Int32, Utf8>>` の再生成と SHA-256 照合、安定した辞書の File・Stream 全4経路、辞書順が変わった場合の Stream 置換と File 拒否は、`python scripts/ipc_dictionary_writer_reference.py --list-dictionary-only` で確認できる。
