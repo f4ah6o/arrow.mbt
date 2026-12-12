@@ -59,9 +59,10 @@ fn Lz4BatchBudget::column(
   match kind {
     FixedSizeList(_, width) =>
       self.column(fixed_size_list_child(column, width), raw_limit)
-    List(_) => {
-      self.buffer((rows + 1L) * 4L, raw_limit)
-      let (first, selected) = list_child_range(column)
+    List(_) | LargeList(_) => {
+      let width = if kind is LargeList(_) { 8 } else { 4 }
+      self.buffer((rows + 1L) * width.to_int64(), raw_limit)
+      let (first, selected) = list_child_range(column, width~)
       self.column(column.children[0].slice(first, selected), raw_limit)
     }
     Struct(_) =>

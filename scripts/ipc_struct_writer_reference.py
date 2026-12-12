@@ -64,9 +64,10 @@ def expected_layout(batch):
                 if valid:
                     validity[index // 8] |= 1 << (index % 8)
         buffers.append(bytes(validity))
-        if at.is_list(kind) or at.is_map(kind):
+        if at.is_list(kind) or at.is_large_list(kind) or at.is_map(kind):
             offsets = column.offsets.to_pylist()
-            buffers.append(struct.pack(f"<{length + 1}i", *(i - offsets[0] for i in offsets)))
+            token = "q" if at.is_large_list(kind) else "i"
+            buffers.append(struct.pack(f"<{length + 1}{token}", *(i - offsets[0] for i in offsets)))
             column_layout(column.values.slice(offsets[0], offsets[-1] - offsets[0]))
         elif at.is_struct(kind):
             for index in range(kind.num_fields):

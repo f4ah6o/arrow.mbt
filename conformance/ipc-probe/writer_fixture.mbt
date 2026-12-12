@@ -15,11 +15,13 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
   if name == "file-list-utf8" || name == "file-lz4-list-utf8" {
     return writer_list_utf8_fixture(name == "file-lz4-list-utf8")
   }
-  if name == "large-list-utf8" || name == "file-large-list-utf8" {
+  if name == "large-list-utf8" ||
+    name == "file-large-list-utf8" ||
+    name == "file-lz4-large-list-utf8" {
     return writer_list_utf8_fixture(
-      false,
+      name == "file-lz4-large-list-utf8",
       large=true,
-      file=name == "file-large-list-utf8",
+      file=name != "large-list-utf8",
     )
   }
   if name == "struct-list" || name == "file-struct-list" {

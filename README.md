@@ -59,10 +59,10 @@ DuckDB-Wasm `1.33.1-dev124.0` のブラウザー版で `insertArrowFromIPCStream
 メタデータの値は必須。未設定は `Unsupported`、明示的な空の値は保持する。
 File はフッターの索引を備え、必要に応じてスキーマとは別のフッターメタデータを指定できる。
 `write_file_lz4(schema, batches)` は、View 以外の対応済みスカラー列を Feather V2 互換の IPC File に書き出す。
-同じスカラー型を使うトップレベルの標準 `List<scalar>`、`Struct<scalar…>`、`List<Struct<scalar…>>` 列にも対応する。
+同じスカラー型を使うトップレベルの標準 `List<scalar>`、`LargeList<scalar>`、`Struct<scalar…>`、`List<Struct<scalar…>>` 列にも対応する。
 トップレベルの `FixedSizeList` 列は、直下の要素が 8・16・32・64 ビットの符号付き・符号なし整数、または Float16・Float32・Float64 の場合に対応する。幅ゼロも指定できる。
 トップレベルの Struct の直下にはスカラー型のフィールドを指定する。
-List、Struct、FixedSizeList の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
+List、LargeList、Struct、FixedSizeList の妥当性ビットは葉の妥当性ビットと独立して保持し、親の NULL に隠れた物理データも選択範囲に含める。
 バッファごとに LZ4 フレームと元のバイト列のうち小さい方を格納する。
 圧縮後の File と、全レコードを非圧縮で格納した場合の File は、どちらも 64 MiB まで。
 レコードのバッファを確保する前に、ヘッダーからトレーラーまでの非圧縮換算サイズを全バッチ分検査する。
@@ -112,9 +112,9 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
 
 File・Stream Writer は、既存のスカラー型を葉に持つトップレベルの標準 `List`、`Struct`、`List<Struct>` に対応する。
-非圧縮の `write_file` と `write_stream` は、トップレベルの `LargeList<scalar>` にも対応する。
+`write_file`、`write_stream`、`write_file_lz4` は、トップレベルの `LargeList<scalar>` にも対応する。
 直下の子には標準 `List` と同じスカラー型を指定できる。辞書、View、ネスト型の子や、他の型の子に置いた `LargeList` は対象外。
-`write_file_lz4` と `write_stream_with_dictionary_deltas` は `LargeList` を含むスキーマに対して `Unsupported` を返す。
+`write_stream_with_dictionary_deltas` は `LargeList` を含むスキーマに対して `Unsupported` を返す。
 トップレベルの標準 `Struct` は、既存のスカラーと標準 `List<スカラー>` をメンバーに持てる。
 List と LargeList のオフセットは選択した子の範囲に合わせてゼロ起点に振り直す。
 LargeList はリトルエンディアンの符号付き 64 ビットオフセットを使い、ゼロ行バッチではゼロを一つ書き出す。
@@ -124,6 +124,7 @@ LargeList はリトルエンディアンの符号付き 64 ビットオフセッ
 Map の `keys_sorted` と entries、key、value のフィールド定義を保持し、NULL の親が参照する範囲も含めて entries と key の物理的な NULL を拒否する。
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
 `python scripts/ipc_list_writer_reference.py` は、PyArrow 由来の LargeList の File・Stream 間の全 4 経路と、MoonBit が直接生成した File・Stream を各ターゲットで検証する。
+`python scripts/ipc_lz4_list_struct_reference.py` は、スライスした `LargeList<Utf8>` の直接出力と PyArrow 由来の LZ4 File の書き戻しを検証し、非圧縮 File の全レコードバッファと照合する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
 Parquet 由来の `List<Dictionary<Int32, Utf8>>` の再生成と SHA-256 照合、安定した辞書の File・Stream 全4経路、辞書順が変わった場合の Stream 置換と File 拒否は、`python scripts/ipc_dictionary_writer_reference.py --list-dictionary-only` で確認できる。
