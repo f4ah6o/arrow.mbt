@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Int8/UInt8/Int16/UInt16/Float16/Float32/Float64 FixedSizeList IPC and Feather V2 with PyArrow."""
+"""Check integer and floating-point FixedSizeList IPC and Feather V2 with PyArrow."""
 
 import argparse
 import io
@@ -30,11 +30,22 @@ SIGNED_VALUES = (-128, 127, -2, 4, -83, 3)
 UNSIGNED_VALUES = (0, 255, 128, 4, 173, 128)
 INT16_VALUES = (-32768, 32767, -258, 0x1234, -8531, 0x3456)
 UINT16_VALUES = (0, 65535, 0x9234, 0x1234, 0xDEAD, 32768)
+INT32_VALUES = (-2**31, 2**31 - 1, -0x1234567, 0x13579BDF, -0x21524111, 0x12345678)
+UINT32_VALUES = (0, 2**32 - 1, 0x92345678, 0x13579BDF, 0xDEADBEEF, 0x89ABCDEF)
+INT64_VALUES = (-2**63, 2**63 - 1, -0x0123456789ABCDEF, 0x13579BDF2468ACE0,
+                -0x2152411021524111, 0x0123456789ABCDEF)
+UINT64_VALUES = (0, 2**64 - 1, 0x923456789ABCDEF0, 0x13579BDF2468ACE0,
+                 0xDEADBEEF01234567, 0xFEDCBA9876543210)
+LZ4_REWRITE_TYPES = (pa.uint16(), pa.int32(), pa.uint32(), pa.int64(), pa.uint64())
 SLICED_VALUES = {
     pa.int8(): ("b", SIGNED_VALUES, 1),
     pa.uint8(): ("B", UNSIGNED_VALUES, 1),
     pa.int16(): ("h", INT16_VALUES, 1),
     pa.uint16(): ("H", UINT16_VALUES, 1),
+    pa.int32(): ("i", INT32_VALUES, 1),
+    pa.uint32(): ("I", UINT32_VALUES, 1),
+    pa.int64(): ("q", INT64_VALUES, 1),
+    pa.uint64(): ("Q", UINT64_VALUES, 1),
     pa.float16(): ("H", HALF_BITS, 0x3C00),
     pa.float32(): ("I", BITS, 0x3F800000),
     pa.float64(): ("Q", DOUBLE_BITS, 0x3FF0000000000000),
@@ -120,6 +131,7 @@ def verify_sliced_values(batch):
     if pa.types.is_integer(element):
         _, values, _ = SLICED_VALUES[element]
         assert first == list(values[:2]) and last == [None, values[-1]]
+        assert all(type(value) is int for value in (*first, last[-1]))
     else:
         assert first[0] == 0 and math.copysign(1, first[0]) == -1 and math.isnan(first[1])
         assert last == [None, 3.0]
@@ -228,7 +240,7 @@ def verify_integer_lz4_frame(command, vector):
     _, message = pa.ipc.MessageReader.open_stream(raw[8:])
     verify_layout(message, nodes, buffers, False)
     encoded_files = [output(command, "file-lz4", payload)]
-    if element == pa.uint16():
+    if element in LZ4_REWRITE_TYPES:
         encoded_files.append(output(command, "stream-to-file-lz4", encode("stream", schema, [batch])))
     for encoded in encoded_files:
         verify_types(encoded, "file", schema, expected_schema)
@@ -261,15 +273,9 @@ def verify(target, raw):
     with TemporaryDirectory(prefix="arrow-ipc-fixed-size-list-") as work:
         command = build_probe(Path(work), target, name="ipc")
         health_check(command)
-        for precision, suffix in (
-            (pa.int8(), "-int8"),
-            (pa.uint8(), "-uint8"),
-            (pa.int16(), "-int16"),
-            (pa.uint16(), "-uint16"),
-            (pa.float16(), "-half"),
-            (pa.float32(), ""),
-            (pa.float64(), "-double"),
-        ):
+        float_suffixes = {pa.float16(): "-half", pa.float32(): "", pa.float64(): "-double"}
+        for precision in SLICED_VALUES:
+            suffix = float_suffixes.get(precision, f"-{precision}")
             schema, batches = sliced_fixture(precision)
             for source in ("file", "stream"):
                 for selected in (batches, []):
@@ -284,7 +290,7 @@ def verify(target, raw):
                     name = "file-lz4-fixed-size-list" + suffix
                     encoded = written_payload(invoke(command, "write", name))
                     verify_lz4_output(encoded, result, schema, expected, True)
-                    if precision == pa.uint16():
+                    if precision in LZ4_REWRITE_TYPES:
                         verify_routes(command, encoded, "file", schema, "sliced")
                         for selected in (batches, []):
                             file_input = encode("file", schema, selected)
@@ -305,7 +311,7 @@ def verify(target, raw):
         verify_routes(command, raw, "stream", vector_schema, "vector")
         verify_routes(command, encode("file", vector_schema, [vector]), "file", vector_schema, "vector")
         health_check(command)
-    print(f"{target}: Int8/UInt8/Int16/UInt16/Float16/Float32/Float64 FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
+    print(f"{target}: integer and floating-point FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
           "Float32 DuckDB-Wasm capture unchanged", flush=True)
 
 

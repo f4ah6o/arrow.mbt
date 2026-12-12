@@ -586,6 +586,20 @@ test "LZ4 FixedSizeList preflight counts sliced parent and child buffers" {
     32,
     56,
   )
+  for
+    (element, width, padded_raw, wire) in [
+      (@arrow.DataType::Integer(Int32), 4, 40, 64),
+      (Integer(UInt32), 4, 40, 64),
+      (Integer(Int64), 8, 64, 88),
+      (Integer(UInt64), 8, 64, 88),
+    ] {
+    // Distinct byte sequences force raw fallback even for eight-byte elements.
+    let values = Bytes::makei(9 * width, index => (index + 1).to_byte())
+    let selected = Bytes::makei(6 * width, index => values[3 * width + index])
+    check_fixed_size_list_lz4_budget(
+      element, values, selected, padded_raw, wire,
+    )
+  }
 }
 
 ///|
@@ -635,7 +649,15 @@ fn check_fixed_size_list_lz4_budget(
     is Err(LimitExceeded("IPC writer LZ4 record metadata limit")),
   )
   // All three buffers use the raw fallback with an eight-byte prefix.
-  let staged = write_lz4_batch(batch.columns, budget, wire, 120)
+  // Wider value buffers still need space for the attempted frame.
+  let candidate = selected.length() - 1
+  let frame_workspace = if candidate.to_int64() >= LZ4_MIN_FRAME_BYTES {
+    candidate + @lz4.encoder_memory_bound().to_int()
+  } else {
+    0
+  }
+  let workspace = 2 * padded_raw + wire + frame_workspace
+  let staged = write_lz4_batch(batch.columns, budget, wire, workspace)
   assert_eq(staged.nodes, [(3L, 1L), (6L, 1L)])
   assert_eq(staged.buffers, [
     (0L, 9L),
@@ -644,10 +666,16 @@ fn check_fixed_size_list_lz4_budget(
   ])
   assert_eq(staged.body.bytes.length(), wire)
   assert_true(
-    (Ok(write_lz4_batch(batch.columns, budget, wire - 1, 120)) catch {
+    (Ok(write_lz4_batch(batch.columns, budget, wire - 1, workspace)) catch {
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer byte limit")),
+  )
+  assert_true(
+    (Ok(write_lz4_batch(batch.columns, budget, wire, workspace - 1)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 compression workspace limit")),
   )
   let limits = {
     ..ReadLimits::default(),

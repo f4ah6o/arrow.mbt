@@ -6,6 +6,10 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
       Integer(UInt8),
       Integer(Int16),
       Integer(UInt16),
+      Integer(Int32),
+      Integer(UInt32),
+      Integer(Int64),
+      Integer(UInt64),
       FloatingPoint(Half),
       FloatingPoint(Single),
       FloatingPoint(Double),
@@ -27,6 +31,26 @@ fn check_fixed_size_list_budget(element : @arrow.DataType) -> Unit raise {
     Integer(UInt16) =>
       (
         24, b"\x01\x00\x02\x00\x00\x00\x00\x80\xff\xff", b"\x00\x00\x00\x80\xff\xff",
+      )
+    Integer(Int32) =>
+      (
+        32, b"\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x80\xef\xbe\xad\xde\xff\xff\xff\x7f",
+        b"\x00\x00\x00\x80\xef\xbe\xad\xde\xff\xff\xff\x7f",
+      )
+    Integer(UInt32) =>
+      (
+        32, b"\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\xef\xbe\xad\xde\xff\xff\xff\xff",
+        b"\x00\x00\x00\x00\xef\xbe\xad\xde\xff\xff\xff\xff",
+      )
+    Integer(Int64) =>
+      (
+        40, b"\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\xef\xbe\xad\xde\xef\xbe\xad\xde\xff\xff\xff\xff\xff\xff\xff\x7f",
+        b"\x00\x00\x00\x00\x00\x00\x00\x80\xef\xbe\xad\xde\xef\xbe\xad\xde\xff\xff\xff\xff\xff\xff\xff\x7f",
+      )
+    Integer(UInt64) =>
+      (
+        40, b"\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x67\x45\x23\x01\xef\xbe\xad\xde\xff\xff\xff\xff\xff\xff\xff\xff",
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x67\x45\x23\x01\xef\xbe\xad\xde\xff\xff\xff\xff\xff\xff\xff\xff",
       )
     FloatingPoint(Half) =>
       (
@@ -161,6 +185,10 @@ test "FixedSizeList width zero does not multiply or divide by its parent offset"
       Integer(UInt8),
       Integer(Int16),
       Integer(UInt16),
+      Integer(Int32),
+      Integer(UInt32),
+      Integer(Int64),
+      Integer(UInt64),
       FloatingPoint(Half),
       FloatingPoint(Single),
     ] {
@@ -214,20 +242,7 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     "unsigned16",
     FixedSizeList(@arrow.Field::new("", Integer(UInt16)), 2),
   )
-  for field in [fixed, double, half, signed, unsigned, signed16, unsigned16] {
-    let schema = @arrow.Schema::new([field])
-    assert_eq(read_file(write_file(schema, [])).schema, schema)
-    assert_eq(read_stream(write_stream(schema, [])).schema, schema)
-    let compressed = read_file(write_file_lz4(schema, []))
-    assert_eq(compressed.schema, schema)
-    assert_eq(compressed.batches.length(), 0)
-    assert_true(
-      (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
-        error => Err(error)
-      })
-      is Err(@arrow.Unsupported(_)),
-    )
-  }
+  let supported = [fixed, double, half, signed, unsigned, signed16, unsigned16]
   let unsupported : Array[@arrow.DataType] = [
     List(fixed),
     Struct([fixed]),
@@ -281,12 +296,40 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     FixedSizeList(signed16, 1),
     FixedSizeList(unsigned16, 0),
     FixedSizeList(unsigned16, 1),
-    FixedSizeList(@arrow.Field::new("", Integer(Int32)), 1),
-    FixedSizeList(@arrow.Field::new("", Integer(Int64)), 1),
-    FixedSizeList(@arrow.Field::new("", Integer(UInt32)), 1),
-    FixedSizeList(@arrow.Field::new("", Integer(UInt64)), 1),
+    FixedSizeList(@arrow.Field::new("", Boolean), 1),
+    FixedSizeList(@arrow.Field::new("", Utf8), 1),
     FixedSizeList(@arrow.Field::new("", Dictionary(Int8, Utf8, false)), 1),
   ]
+  for
+    element in [
+      @arrow.DataType::Integer(Int32),
+      Integer(UInt32),
+      Integer(Int64),
+      Integer(UInt64),
+    ] {
+    let field = @arrow.Field::new(
+      "vector",
+      FixedSizeList(@arrow.Field::new("", element), 2),
+    )
+    supported.push(field)
+    unsupported.push(List(field))
+    unsupported.push(Struct([field]))
+    unsupported.push(FixedSizeList(field, 1))
+  }
+  for field in supported {
+    let schema = @arrow.Schema::new([field])
+    assert_eq(read_file(write_file(schema, [])).schema, schema)
+    assert_eq(read_stream(write_stream(schema, [])).schema, schema)
+    let compressed = read_file(write_file_lz4(schema, []))
+    assert_eq(compressed.schema, schema)
+    assert_eq(compressed.batches.length(), 0)
+    assert_true(
+      (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+        error => Err(error)
+      })
+      is Err(@arrow.Unsupported(_)),
+    )
+  }
   for kind in unsupported {
     let schema = @arrow.Schema::new([@arrow.Field::new("unsupported", kind)])
     assert_true(

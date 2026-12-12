@@ -743,7 +743,8 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// scalar or standard List-of-scalar members.
 /// Top-level Map columns use Utf8 keys and these same scalar value types.
 /// Their entries and keys must be physically non-null.
-/// Top-level FixedSizeList columns support immediate Int8, UInt8, Int16, UInt16, Float16, Float32 or Float64 elements.
+/// Top-level FixedSizeList columns support immediate signed and unsigned
+/// 8-, 16-, 32- and 64-bit integer elements and Float16, Float32 and Float64.
 /// Top-level Utf8 and signed Int64 dictionary columns retain their index type
 /// and ordering. Logically equal dictionaries are reused. A change emits a
 /// full replacement before the dependent record batch, including an append.
