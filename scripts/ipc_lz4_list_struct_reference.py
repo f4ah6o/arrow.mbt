@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate LZ4 File and Feather V2 for standard Lists and scalar Structs."""
+"""Gate LZ4 File and Feather V2 for List, LargeList and scalar Struct columns."""
 
 import argparse
 import hashlib
@@ -16,6 +16,7 @@ from arrow_reference import PYARROW_VERSION
 from conformance import MOONC_VERSION, TARGETS, checked, health_check, invoke, written_payload
 from duckdb_wasm_reference import load_payload
 from ipc_list_struct_writer_reference import duckdb_fixture, pyarrow_fixture
+from ipc_list_writer_reference import direct_large_list_fixture
 from ipc_lz4_file_reference import compare_buffers, output, record_bodies, require
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
 from ipc_struct_writer_reference import duckdb_fixture as duckdb_struct_fixture
@@ -70,7 +71,8 @@ def verify_file(command, compressed, raw, schema, batches, expected_wire, footer
         for index in reversed(range(len(batches))):
             got = reader.get_batch(index)
             got.validate(full=True)
-            require(got.equals(batches[index], check_metadata=True),
+            want = batches[index]
+            require(got.num_rows == want.num_rows and got.equals(want, check_metadata=True),
                     f"compressed random-access batch {index} differs")
     table = feather.read_table(io.BytesIO(compressed))
     require(table.equals(pa.Table.from_batches(batches, schema=schema), check_metadata=True),
@@ -217,6 +219,26 @@ def verify_scalar_lists(command):
     return len(compressed), len(raw)
 
 
+def verify_large_list(command):
+    schema, batches = direct_large_list_fixture()
+    source = make_file(schema, batches)
+    require_frames(source)
+    expected_wire = wire_schema(source, "file")
+    footer = [[b"footer".hex(), b"\xff\0".hex()], [b"footer".hex(), ""]]
+    raw = written_payload(invoke(command, "write", "file-large-list-utf8"))
+    compressed = written_payload(invoke(command, "write", "file-lz4-large-list-utf8"))
+    kinds = verify_file(command, compressed, raw, schema, batches, expected_wire, footer)
+    require(kinds == {"empty", "raw", "framed"}, "sliced LargeList must exercise all storage kinds")
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, footer)
+
+    # Compare the PyArrow LZ4 re-export to the same independently checked
+    # ordinary bytes, including the strings masked by the null parent.
+    require(output(command, "file", source) == raw, "PyArrow LargeList physical data changed")
+    compressed = output(command, "file-lz4", source)
+    kinds = verify_file(command, compressed, raw, schema, batches, expected_wire, footer)
+    require(kinds == {"empty", "raw", "framed"}, "re-export must exercise all storage kinds")
+
+
 def struct_feather():
     # Reproduce the pinned JSON producer with a Struct and a List sibling.
     def row(index):
@@ -347,12 +369,14 @@ def verify(target):
         require(kinds == {"empty", "raw", "framed"}, "expected all three buffer storage kinds")
         require(100 * len(compressed) <= 40 * len(raw), "synthetic LZ4 size exceeds 40%")
         scalar_compressed, scalar_raw = verify_scalar_lists(command)
+        verify_large_list(command)
         struct_compressed, struct_raw = verify_scalar_structs(command)
     print(f"{target}: 688-byte DuckDB Stream, sliced masks, PyArrow IPC File and Feather V2 "
           f"both directions, synthetic {len(compressed)}/{len(raw)} bytes ({len(compressed) / len(raw):.2%})",
           flush=True)
     print(f"{target}: 624-byte DuckDB List<Int64>, sliced List<Utf8>, and pinned 2048-row "
           f"default Feather List<Float64>; {scalar_compressed}/{scalar_raw} output bytes", flush=True)
+    print(f"{target}: sliced LargeList<Utf8> direct output and PyArrow LZ4 File roundtrip", flush=True)
     print(f"{target}: canonicalized 744-byte DuckDB Struct, sliced scalar Struct, and pinned "
           f"49,618-byte Struct + List Feather; {struct_compressed}/{struct_raw} output bytes", flush=True)
 

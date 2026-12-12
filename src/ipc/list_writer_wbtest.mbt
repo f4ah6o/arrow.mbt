@@ -47,9 +47,13 @@ fn check_scalar_list_writer_slice(width : Int32) -> Unit raise {
     ]),
   ])
   let batches : ReadOnlyArray[@arrow.RecordBatch] = [window, empty, no_offsets]
-  for file in [false, true] {
+  for (file, lz4) in [(false, false), (true, false), (true, true)] {
     let decoded = if file {
-      let bytes = write_file(schema, batches)
+      let bytes = if lz4 {
+        write_file_lz4(schema, batches)
+      } else {
+        write_file(schema, batches)
+      }
       let reader = FileReader::new(@arrow.Buffer::new(bytes).view())
       assert_true(reader.schema == schema)
       ReadOnlyArray::makei(reader.num_batches(), i => reader.get_batch(i))
@@ -214,15 +218,28 @@ test "LargeList writer retains Int64 child ranges and enforces exact body and va
     max_body_bytes: 24, // padded parent validity and two Int64 offsets
     max_values_per_batch: 4294967298L, // parent plus hidden child slots
   }
-  for file in [false, true] {
-    let write = fn(limits : ReadLimits) -> Bytes raise @arrow.ArrowError {
+  for (file, lz4) in [(false, false), (true, false), (true, true)] {
+    // The LZ4 body adds an eight-byte raw prefix to each nonempty buffer.
+    let limits = if lz4 { { ..limits, max_body_bytes: 40, } } else { limits }
+    let write = fn(
+      limits : ReadLimits,
+      output_limit : Int32,
+    ) -> Bytes raise @arrow.ArrowError {
       if file {
-        write_file_with_limits(schema, [batch], [], limits)
+        write_file_with_limits(schema, [batch], [], limits, lz4~, output_limit~)
       } else {
         write_stream_with_limits(schema, [batch], limits, emit_deltas=false)
       }
     }
-    let bytes = write(limits)
+    let bytes = write(limits, IPC_WRITE_MAX_BYTES)
+    if lz4 {
+      let output_limit = bytes.length()
+      assert_eq(write(limits, output_limit), bytes)
+      assert_true(
+        (Ok(write(limits, output_limit - 1)) catch { error => Err(error) })
+        is Err(LimitExceeded("IPC writer byte limit")),
+      )
+    }
     let data = if file {
       read_file(bytes, limits~)
     } else {
@@ -231,18 +248,21 @@ test "LargeList writer retains Int64 child ranges and enforces exact body and va
     let list = data.batches[0].columns[0]
     assert_true(list.is_physically_null(0L))
     assert_eq(list.children[0].length, 4294967297L)
+    assert_true(list.children[0].buffers.is_empty())
     assert_true(
       list.buffers[0].as_bytes_view() ==
       b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"[:],
     )
     for
       tighter in [
-        { ..limits, max_body_bytes: 23, },
+        { ..limits, max_body_bytes: limits.max_body_bytes - 1, },
         { ..limits, max_values_per_batch: 4294967297L, },
         { ..limits, max_fields: 1, },
         { ..limits, max_depth: 1, },
       ] {
-      let result = Ok(write(tighter)) catch { error => Err(error) }
+      let result = Ok(write(tighter, IPC_WRITE_MAX_BYTES)) catch {
+        error => Err(error)
+      }
       assert_true(result is Err(LimitExceeded(_)))
     }
   }
@@ -315,10 +335,7 @@ test "LargeList writer rejects unsupported schemas in all writer modes" {
   let leaf = @arrow.Field::new("item", Utf8)
   let wide = @arrow.Field::new("large", LargeList(leaf))
   let schema = @arrow.Schema::new([wide])
-  assert_true(
-    (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
-    is Err(Unsupported(_)),
-  )
+  assert_true(read_file(write_file_lz4(schema, [])).schema == schema)
   assert_true(
     (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
       error => Err(error)
@@ -355,6 +372,10 @@ test "LargeList writer rejects unsupported schemas in all writer modes" {
     )
     assert_true(
       (Ok(write_file(schema, [])) catch { error => Err(error) })
+      is Err(Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
       is Err(Unsupported(_)),
     )
   }

@@ -233,26 +233,57 @@ test "LZ4 logical preflight counts zero-size descriptors before allocating" {
 
 ///|
 test "LZ4 scalar List preflight charges the sliced child bytes hidden by a null parent" {
-  let kind : @arrow.DataType = List(@arrow.Field::new("item", Utf8))
+  check_lz4_list_budget(4)
+}
+
+///|
+test "LZ4 LargeList preflight charges the sliced child bytes hidden by a null parent" {
+  check_lz4_list_budget(8)
+}
+
+///|
+fn sliced_lz4_scalar_list(
+  width : Int32,
+) -> @arrow.RecordBatch raise @arrow.ArrowError {
+  let item = @arrow.Field::new("item", Utf8)
+  let kind : @arrow.DataType = if width == 8 {
+    LargeList(item)
+  } else {
+    List(item)
+  }
   let schema = @arrow.Schema::new([@arrow.Field::new("items", kind)])
   let builder = @arrow.ArrayBuilder::new(Utf8)
   for value in [Some("before"), Some("Z".repeat(4097)), None, Some("after")] {
     builder.append(value.map(text => @arrow.Scalar::Text(text)))
   }
-  let offsets = @arrow.Buffer::new(
-    b"\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00",
-  ).view()
+  let offsets = WireBytes::new(4 * width)
+  for index in [0L, 1L, 3L, 4L] {
+    offsets.number(width, index)
+  }
   let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x05").view(), 3L)
-  let list = @arrow.ArrayData::new(kind, 3L, validity~, buffers=[offsets], children=[
-    builder.finish(),
-  ]).slice(1L, 1L)
-  let batch = @arrow.RecordBatch::new(schema, [list])
+  let list = @arrow.ArrayData::new(
+    kind,
+    3L,
+    validity~,
+    buffers=[@arrow.Buffer::new(Bytes::from_array(offsets.bytes[:])).view()],
+    children=[builder.finish()],
+  ).slice(1L, 1L)
+  @arrow.RecordBatch::new(schema, [list])
+}
+
+///|
+fn check_lz4_list_budget(width : Int32) -> Unit raise {
+  let batch = sliced_lz4_scalar_list(width)
+  let schema = batch.schema
   // Parent validity and offsets followed by child validity, offsets and data.
-  let raw = 1 + 8 + 1 + 12 + 4097
+  let raw = 1 + 2 * width + 1 + 12 + 4097
+  let padded_raw = 8 + 2 * width + 8 + 16 + 4104
   let metadata = 104 + 16 * (2 + 5)
   let budget = preflight_lz4_batch(batch.columns, raw, metadata)
+  assert_eq(budget.nodes, 2L)
+  assert_eq(budget.descriptors, 5L)
   assert_eq(budget.raw, raw.to_int64())
-  assert_eq(budget.padded_raw, 8L + 8L + 8L + 16L + 4104L)
+  assert_eq(budget.padded_raw, padded_raw.to_int64())
   assert_eq(budget.wire_metadata(), metadata.to_int64())
   assert_true(
     (Ok(preflight_lz4_batch(batch.columns, raw, metadata - 1)) catch {
@@ -262,7 +293,30 @@ test "LZ4 scalar List preflight charges the sliced child bytes hidden by a null 
   )
   let staged = write_lz4_batch(batch.columns, budget, raw - 1, 1024 * 1024)
   assert_eq(staged.nodes, [(1L, 1L), (2L, 1L)])
-  assert_true(staged.body.bytes.length() < raw - 1)
+  let wire = staged.body.bytes.length()
+  assert_true(wire < raw - 1)
+  // The selected UTF-8 payload is the largest buffer. At the exact body
+  // limit the candidate scratch is capped by the wire size minus its prefix.
+  let workspace = 2 * padded_raw +
+    wire +
+    (wire - 8) +
+    @lz4.encoder_memory_bound().to_int()
+  assert_eq(
+    write_lz4_batch(batch.columns, budget, wire, workspace).body.bytes,
+    staged.body.bytes,
+  )
+  assert_true(
+    (Ok(write_lz4_batch(batch.columns, budget, wire - 1, workspace)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer byte limit")),
+  )
+  assert_true(
+    (Ok(write_lz4_batch(batch.columns, budget, wire, workspace - 1)) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 compression workspace limit")),
+  )
   let limits = { ..ReadLimits::default(), max_body_bytes: raw, }
   let encoded = write_file_with_limits(schema, [batch], [], limits, lz4=true)
   assert_eq(read_file(encoded, limits~).batches[0].num_rows, 1L)
@@ -286,6 +340,42 @@ test "LZ4 scalar List preflight charges the sliced child bytes hidden by a null 
       error => Err(error)
     })
     is Err(LimitExceeded("IPC writer batch row or value limit")),
+  )
+}
+
+///|
+test "LZ4 LargeList File charges the equivalent uncompressed File size" {
+  let batch = sliced_lz4_scalar_list(8)
+  let schema = batch.schema
+  let empty = batch.slice(0L, 0L)
+  let count = 16 + @lz4.encoder_memory_bound().to_int() / 4096
+  let batches = ReadOnlyArray::makei(count, i => {
+    if i == 1 {
+      empty
+    } else {
+      batch
+    }
+  })
+  let metadata : ReadOnlyArray[@arrow.KeyValue] = [
+    { key: b"footer", value: Some(b"large"), },
+  ]
+  let exact = write_file(schema, batches, metadata~).length()
+  let compressed = write_file_lz4(schema, batches, metadata~)
+  assert_true(compressed.length() < exact - 1)
+  let write = fn(output_limit : Int32) -> Bytes raise @arrow.ArrowError {
+    write_file_with_limits(
+      schema,
+      batches,
+      metadata,
+      ReadLimits::default(),
+      lz4=true,
+      output_limit~,
+    )
+  }
+  assert_eq(write(exact), compressed)
+  assert_true(
+    (Ok(write(exact - 1)) catch { error => Err(error) })
+    is Err(LimitExceeded("IPC writer LZ4 logical File byte limit")),
   )
 }
 
