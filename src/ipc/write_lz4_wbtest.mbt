@@ -579,6 +579,13 @@ test "LZ4 FixedSizeList preflight counts sliced parent and child buffers" {
     32,
     56,
   )
+  check_fixed_size_list_lz4_budget(
+    Integer(UInt16),
+    b"\x01\x00\x02\x00\x03\x00\x00\x00\xff\xff\x34\x92\x34\x12\xad\xde\x00\x80",
+    b"\x00\x00\xff\xff\x34\x92\x34\x12\xad\xde\x00\x80",
+    32,
+    56,
+  )
 }
 
 ///|
@@ -650,8 +657,16 @@ fn check_fixed_size_list_lz4_budget(
   let bytes = write_file_with_limits(schema, [batch], [], limits, lz4=true)
   let decoded = read_file(bytes, limits~).batches[0]
   assert_eq(decoded.num_rows, 3L)
+  let column = decoded.columns[0]
+  let child = column.children[0]
+  for index, is_null in [false, true, false] {
+    assert_eq(column.is_physically_null(index.to_int64()), is_null)
+  }
+  for index, is_null in [false, false, false, false, true, false] {
+    assert_eq(child.is_physically_null(index.to_int64()), is_null)
+  }
   assert_eq(
-    decoded.columns[0].children[0].buffers[0].as_bytes_view(),
+    child.buffers[0].as_bytes_view(),
     selected[:],
   )
   assert_true(

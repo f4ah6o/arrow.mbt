@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Int8/UInt8/Int16/Float16/Float32/Float64 FixedSizeList IPC and Feather V2 writing with PyArrow."""
+"""Check Int8/UInt8/Int16/UInt16/Float16/Float32/Float64 FixedSizeList IPC and Feather V2 with PyArrow."""
 
 import argparse
 import io
@@ -29,10 +29,12 @@ DOUBLE_BITS = (0x8000000000000000, 0x7FF8000000012345, 0xBFF8000000000000,
 SIGNED_VALUES = (-128, 127, -2, 4, -83, 3)
 UNSIGNED_VALUES = (0, 255, 128, 4, 173, 128)
 INT16_VALUES = (-32768, 32767, -258, 0x1234, -8531, 0x3456)
+UINT16_VALUES = (0, 65535, 0x9234, 0x1234, 0xDEAD, 32768)
 SLICED_VALUES = {
     pa.int8(): ("b", SIGNED_VALUES, 1),
     pa.uint8(): ("B", UNSIGNED_VALUES, 1),
     pa.int16(): ("h", INT16_VALUES, 1),
+    pa.uint16(): ("H", UINT16_VALUES, 1),
     pa.float16(): ("H", HALF_BITS, 0x3C00),
     pa.float32(): ("I", BITS, 0x3F800000),
     pa.float64(): ("Q", DOUBLE_BITS, 0x3FF0000000000000),
@@ -219,16 +221,23 @@ def verify_integer_lz4_frame(command, vector):
     batch = pa.record_batch([column], schema=schema)
     payload = encode("file", schema, [batch])
     raw = output(command, "file", payload)
-    encoded = output(command, "file-lz4", payload)
-    for result, compressed in ((raw, False), (encoded, True)):
-        verify_types(result, "file", schema, wire_schema(payload, "file"))
-        _, message = pa.ipc.MessageReader.open_stream(result[8:])
-        verify_layout(message, [(rows, rows // 2), (2 * rows, rows // 2)],
-                      [parent_validity, child_validity, raw_values], compressed)
-    assert compare_buffers(encoded, raw) == ({"framed"}, {"compressed"})
-    table = feather.read_table(io.BytesIO(encoded))
-    table.validate(full=True)
-    assert table.equals(pa.Table.from_batches([batch]), check_metadata=True)
+    expected_schema = wire_schema(payload, "file")
+    nodes = [(rows, rows // 2), (2 * rows, rows // 2)]
+    buffers = [parent_validity, child_validity, raw_values]
+    verify_types(raw, "file", schema, expected_schema)
+    _, message = pa.ipc.MessageReader.open_stream(raw[8:])
+    verify_layout(message, nodes, buffers, False)
+    encoded_files = [output(command, "file-lz4", payload)]
+    if element == pa.uint16():
+        encoded_files.append(output(command, "stream-to-file-lz4", encode("stream", schema, [batch])))
+    for encoded in encoded_files:
+        verify_types(encoded, "file", schema, expected_schema)
+        _, message = pa.ipc.MessageReader.open_stream(encoded[8:])
+        verify_layout(message, nodes, buffers, True)
+        assert compare_buffers(encoded, raw) == ({"framed"}, {"compressed"})
+        table = feather.read_table(io.BytesIO(encoded))
+        table.validate(full=True)
+        assert table.equals(pa.Table.from_batches([batch]), check_metadata=True)
 
 
 def verify_routes(command, payload, source, schema, fixture, with_batches=True):
@@ -256,6 +265,7 @@ def verify(target, raw):
             (pa.int8(), "-int8"),
             (pa.uint8(), "-uint8"),
             (pa.int16(), "-int16"),
+            (pa.uint16(), "-uint16"),
             (pa.float16(), "-half"),
             (pa.float32(), ""),
             (pa.float64(), "-double"),
@@ -274,8 +284,19 @@ def verify(target, raw):
                     name = "file-lz4-fixed-size-list" + suffix
                     encoded = written_payload(invoke(command, "write", name))
                     verify_lz4_output(encoded, result, schema, expected, True)
-                    verify_lz4_output(output(command, "file-lz4", schema_only),
-                                      output(command, "file", schema_only), schema, expected, False)
+                    if precision == pa.uint16():
+                        verify_routes(command, encoded, "file", schema, "sliced")
+                        for selected in (batches, []):
+                            file_input = encode("file", schema, selected)
+                            stream_input = encode("stream", schema, selected)
+                            uncompressed = output(command, "stream-to-file", stream_input)
+                            for route, payload in (("file-lz4", file_input),
+                                                   ("stream-to-file-lz4", stream_input)):
+                                verify_lz4_output(output(command, route, payload),
+                                                  uncompressed, schema, expected, bool(selected))
+                    else:
+                        verify_lz4_output(output(command, "file-lz4", schema_only),
+                                          output(command, "file", schema_only), schema, expected, False)
             if pa.types.is_integer(precision):
                 verify_integer_lz4_frame(command, schema.field(0))
             else:
@@ -284,7 +305,7 @@ def verify(target, raw):
         verify_routes(command, raw, "stream", vector_schema, "vector")
         verify_routes(command, encode("file", vector_schema, [vector]), "file", vector_schema, "vector")
         health_check(command)
-    print(f"{target}: Int8/UInt8/Int16/Float16/Float32/Float64 FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
+    print(f"{target}: Int8/UInt8/Int16/UInt16/Float16/Float32/Float64 FixedSizeList IPC and LZ4 Feather V2 match PyArrow; "
           "Float32 DuckDB-Wasm capture unchanged", flush=True)
 
 
