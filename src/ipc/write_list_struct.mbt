@@ -45,9 +45,10 @@ fn WriteBatchBudget::column(
   self.buffer(if nulls == 0L { 0L } else { bitmap_size })
   match kind {
     FixedSizeList(_, width) => self.column(fixed_size_list_child(column, width))
-    List(_) | Map(_, _) => {
-      self.buffer((length + 1L) * 4L)
-      let (first, selected) = list_child_range(column)
+    List(_) | LargeList(_) | Map(_, _) => {
+      let width = if kind is LargeList(_) { 8 } else { 4 }
+      self.buffer((length + 1L) * width.to_int64())
+      let (first, selected) = list_child_range(column, width~)
       let child = column.children[0].slice(first, selected)
       if kind is Map(_, _) {
         check_map_entries(child)

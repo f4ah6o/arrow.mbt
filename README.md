@@ -112,13 +112,18 @@ IPC Writer は、独立に構築した入力の検証とは別に、公式 IPC 1
 [対象入力と判定の詳細](ARCHITECTURE.md#arrow-008-の公式-ipc-書き戻し)
 
 File・Stream Writer は、既存のスカラー型を葉に持つトップレベルの標準 `List`、`Struct`、`List<Struct>` に対応する。
+非圧縮の `write_file` と `write_stream` は、トップレベルの `LargeList<scalar>` にも対応する。
+直下の子には標準 `List` と同じスカラー型を指定できる。辞書、View、ネスト型の子や、他の型の子に置いた `LargeList` は対象外。
+`write_file_lz4` と `write_stream_with_dictionary_deltas` は `LargeList` を含むスキーマに対して `Unsupported` を返す。
 トップレベルの標準 `Struct` は、既存のスカラーと標準 `List<スカラー>` をメンバーに持てる。
-List のオフセットは選択した子の範囲に合わせて振り直す。
+List と LargeList のオフセットは選択した子の範囲に合わせてゼロ起点に振り直す。
+LargeList はリトルエンディアンの符号付き 64 ビットオフセットを使い、ゼロ行バッチではゼロを一つ書き出す。
 各階層の validity、NULL の親に隠れた物理値、フィールド順とメタデータを保持する。
 子のない Struct も行数と NULL を保持する。
 トップレベルの標準 Map は、32 ビットの Map オフセット、Utf8 キー、既存のスカラー値に対応する。
 Map の `keys_sorted` と entries、key、value のフィールド定義を保持し、NULL の親が参照する範囲も含めて entries と key の物理的な NULL を拒否する。
 PyArrow が生成した File・Stream と、DuckDB-Wasm が直接返した IPC Stream を使って検証する。
+`python scripts/ipc_list_writer_reference.py` は、PyArrow 由来の LargeList の File・Stream 間の全 4 経路と、MoonBit が直接生成した File・Stream を各ターゲットで検証する。
 
 辞書列の Writer は、PyArrow の `dictionary_encode` 入力、Stream の辞書置換、公式の符号なし索引付き File・Stream で検証する。
 Parquet 由来の `List<Dictionary<Int32, Utf8>>` の再生成と SHA-256 照合、安定した辞書の File・Stream 全4経路、辞書順が変わった場合の Stream 置換と File 拒否は、`python scripts/ipc_dictionary_writer_reference.py --list-dictionary-only` で確認できる。

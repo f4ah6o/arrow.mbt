@@ -15,6 +15,13 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
   if name == "file-list-utf8" || name == "file-lz4-list-utf8" {
     return writer_list_utf8_fixture(name == "file-lz4-list-utf8")
   }
+  if name == "large-list-utf8" || name == "file-large-list-utf8" {
+    return writer_list_utf8_fixture(
+      false,
+      large=true,
+      file=name == "file-large-list-utf8",
+    )
+  }
   if name == "struct-list" || name == "file-struct-list" {
     return writer_struct_list_fixture(name == "file-struct-list")
   }
@@ -217,17 +224,23 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
 }
 
 ///|
-fn writer_list_utf8_fixture(lz4 : Bool) -> Bytes raise @arrow.ArrowError {
-  let kind : @arrow.DataType = List(
-    @arrow.Field::new("item", Utf8, metadata=[
-      { key: b"leaf", value: Some(b"\xff\x00"), },
-    ]),
+fn writer_list_utf8_fixture(
+  lz4 : Bool,
+  large~ : Bool = false,
+  file~ : Bool = true,
+) -> Bytes raise @arrow.ArrowError {
+  let item = @arrow.Field::new("item", Utf8, metadata=[
+    { key: b"leaf", value: Some(b"\xff\x00"), },
+  ])
+  let kind : @arrow.DataType = if large { LargeList(item) } else { List(item) }
+  let schema = @arrow.Schema::new(
+    [
+      @arrow.Field::new("items", kind, metadata=[
+        { key: b"parent", value: Some(b"list"), },
+      ]),
+    ],
+    metadata=[{ key: b"schema", value: Some(b""), }],
   )
-  let schema = @arrow.Schema::new([
-    @arrow.Field::new("items", kind, metadata=[
-      { key: b"parent", value: Some(b"list"), },
-    ]),
-  ], metadata=[{ key: b"schema", value: Some(b""), }])
   let child = writer_column(Utf8, [
     Some(Text("discard before child")),
     Some(Text("discard before list")),
@@ -239,14 +252,23 @@ fn writer_list_utf8_fixture(lz4 : Bool) -> Bytes raise @arrow.ArrowError {
     Some(Text("tail")),
     Some(Text("discard after")),
   ]).slice(1L, 8L)
-  let offsets = @arrow.Buffer::new(
-    b"\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00\x05\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00",
-  ).view()
+  let width = if large { 8 } else { 4 }
+  let offsets = []
+  for offset in [0, 1, 3, 5, 5, 7, 8] {
+    offsets.push(offset.to_byte())
+    for _ in 1..<width {
+      offsets.push(0)
+    }
+  }
   let validity = @arrow.Bitmap::new(@arrow.Buffer::new(b"\x3b").view(), 6L)
   let batch = @arrow.RecordBatch::new(schema, [
-    @arrow.ArrayData::new(kind, 6L, validity~, buffers=[offsets], children=[
-      child,
-    ]),
+    @arrow.ArrayData::new(
+      kind,
+      6L,
+      validity~,
+      buffers=[@arrow.Buffer::new(Bytes::from_array(offsets[:])).view()],
+      children=[child],
+    ),
   ])
   let batches : ReadOnlyArray[@arrow.RecordBatch] = [
     batch.slice(1L, 4L),
@@ -258,8 +280,10 @@ fn writer_list_utf8_fixture(lz4 : Bool) -> Bytes raise @arrow.ArrowError {
   ]
   if lz4 {
     @ipc.write_file_lz4(schema, batches, metadata~)
-  } else {
+  } else if file {
     @ipc.write_file(schema, batches, metadata~)
+  } else {
+    @ipc.write_stream(schema, batches)
   }
 }
 

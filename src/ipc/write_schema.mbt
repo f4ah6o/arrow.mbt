@@ -168,6 +168,7 @@ fn check_writer_schema(
   limits : ReadLimits,
   nested_dictionaries~ : Bool = false,
   allow_fixed_size_list~ : Bool = false,
+  allow_large_list~ : Bool = false,
 ) -> Unit raise @arrow.ArrowError {
   let mut fields_left = limits.max_fields
   for field in schema.fields {
@@ -184,6 +185,13 @@ fn check_writer_schema(
         }
         field.data_type.validate()
         fields_left -= writer_field_count(1, 2, fields_left, limits)
+      }
+      LargeList(element) => {
+        if !allow_large_list {
+          raise @arrow.Unsupported("IPC writer type")
+        }
+        fields_left -= writer_field_count(1, 2, fields_left, limits)
+        ignore(write_type_tag(element.data_type))
       }
       List(element) => {
         fields_left -= writer_field_count(1, 2, fields_left, limits)
@@ -272,13 +280,14 @@ fn WireBytes::write_field(
     Struct(_) => 13L
     FixedSizeList(_, _) => 16L
     Map(_, _) => 17L
+    LargeList(_) => 21L
     // The nested and LZ4 schema checks use write_type_tag, which excludes Views.
     BinaryView => 23L
     Utf8View => 24L
     _ => write_type_tag(kind)
   }
   let has_children = kind
-    is (List(_) | Struct(_) | FixedSizeList(_, _) | Map(_, _))
+    is (List(_) | LargeList(_) | Struct(_) | FixedSizeList(_, _) | Map(_, _))
   let item = self.table([
     4,
     1,
