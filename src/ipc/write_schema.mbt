@@ -179,7 +179,7 @@ fn check_writer_schema(
       FixedSizeList(child, _) => {
         if !allow_fixed_size_list ||
           !(child.data_type
-          is (FloatingPoint(Half | Single | Double) | Integer(Int8))) {
+          is (FloatingPoint(Half | Single | Double) | Integer(Int8 | UInt8))) {
           raise @arrow.Unsupported("IPC writer type")
         }
         field.data_type.validate()
