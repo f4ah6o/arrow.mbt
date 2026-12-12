@@ -27,7 +27,7 @@ def pyarrow_fixture():
     ], metadata={b"schema": b""})
     values = pa.Array.from_buffers(pa.int8(), 4, [pa.py_buffer(b"\x0d"), pa.py_buffer(b"abcd")])
     entries = pa.StructArray.from_arrays(
-        [pa.array(["", "日本語", "hidden", "z"]), values], fields=[key, value],
+        [pa.array(["", "日本語", "hidden" * 32, "z"]), values], fields=[key, value],
     )
     # The second (null) Map physically contains the third key and value.
     column = pa.Array.from_buffers(kind, 4, [

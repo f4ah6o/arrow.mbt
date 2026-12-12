@@ -71,6 +71,11 @@ test "Map checks the emitted entries and keys in their own logical views" {
   let entries = map_test_entries(entries_mask=b'\x1c', keys_mask=b'\x38')
   check_map_entries(entries.slice(1L, 3L))
   check_map_entries(entries.slice(5L, 0L))
+  let batch = map_test_batch(entries.slice(1L, 3L), offsets=[0L, 3L])
+  let compressed = write_file_lz4(batch.schema, [batch])
+  let column = read_file(compressed).batches[0].columns[0]
+  assert_true(column.is_logically_null(0L))
+  assert_eq(column.children[0].length, 3L)
   for
     invalid in [
       map_test_entries(entries_mask=b'\x37'),
@@ -187,6 +192,112 @@ test "Map preflight bounds the aligned body and record frame before emission" {
     )
     assert_eq(output.bytes.length(), 0)
   }
+}
+
+///|
+test "LZ4 Map budgets selected entries and both leaves under a null Map row" {
+  let batch = map_test_batch(map_test_entries())
+  // Four nodes and six descriptors, including empty entries/key validity
+  // and key data. Null values contribute a node and no buffers.
+  let raw = 25 // 1 byte of validity and 8 + 16 bytes of offsets.
+  let metadata = 264
+  let budget = preflight_lz4_batch(batch.columns, raw, metadata)
+  assert_eq(budget.nodes, 4L)
+  assert_eq(budget.descriptors, 6L)
+  assert_eq(budget.raw, raw.to_int64())
+  assert_eq(budget.padded_raw, 32L)
+  assert_eq(budget.raw_metadata(), 256L)
+  assert_eq(budget.wire_metadata(), metadata.to_int64())
+  for (raw_limit, metadata_limit) in [(raw - 1, metadata), (raw, metadata - 1)] {
+    assert_true(
+      (Ok(preflight_lz4_batch(batch.columns, raw_limit, metadata_limit)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded(_)),
+    )
+  }
+  let wire = 56 // Three nonempty buffers, all too small for an LZ4 frame.
+  let workspace = 2 * 32 + wire
+  let staged = write_lz4_batch(batch.columns, budget, wire, workspace)
+  assert_eq(staged.body.bytes.length(), wire)
+  assert_eq(staged.nodes, [(1L, 1L), (3L, 0L), (3L, 0L), (3L, 3L)])
+  for
+    (wire_limit, workspace_limit) in [
+      (wire - 1, workspace),
+      (wire, workspace - 1),
+    ] {
+    assert_true(
+      (Ok(write_lz4_batch(batch.columns, budget, wire_limit, workspace_limit)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded(_)),
+    )
+  }
+  let limits = {
+    ..ReadLimits::default(),
+    max_rows: 1L,
+    max_values_per_batch: 10L,
+    max_messages: 2,
+    max_body_bytes: wire,
+  }
+  let schema = batch.schema
+  let compressed = write_file_with_limits(schema, [batch], [], limits, lz4=true)
+  let exact = compressed.length()
+  assert_eq(
+    write_file_with_limits(
+      schema,
+      [batch],
+      [],
+      limits,
+      lz4=true,
+      output_limit=exact,
+    ),
+    compressed,
+  )
+  for
+    tighter in [
+      { ..limits, max_values_per_batch: 9L, },
+      { ..limits, max_messages: 1, },
+      { ..limits, max_body_bytes: wire - 1, },
+    ] {
+    assert_true(
+      (Ok(write_file_with_limits(schema, [batch], [], tighter, lz4=true)) catch {
+        error => Err(error)
+      })
+      is Err(LimitExceeded(_)),
+    )
+  }
+  let logical = write_file(schema, [batch]).length()
+  assert_true(
+    (Ok(
+      write_file_with_limits(
+        schema,
+        [batch],
+        [],
+        limits,
+        lz4=true,
+        output_limit=logical - 1,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer LZ4 logical File byte limit")),
+  )
+  assert_true(
+    (Ok(
+      write_file_with_limits(
+        schema,
+        [batch],
+        [],
+        limits,
+        lz4=true,
+        output_limit=exact - 1,
+      ),
+    ) catch {
+      error => Err(error)
+    })
+    is Err(LimitExceeded("IPC writer byte limit")),
+  )
 }
 
 ///|
