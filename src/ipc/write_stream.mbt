@@ -649,7 +649,10 @@ fn WireBytes::write_batches(
     [],
     capacity=dictionary_fields.length(),
   )
-  let body_limit = if emit_deltas || preflight {
+  // A LargeList schema uses the body cap for sibling dictionary frames too.
+  let body_limit = if emit_deltas ||
+    preflight ||
+    schema.fields.iter().any(field => field.data_type is LargeList(_)) {
     limits.max_body_bytes
   } else {
     output.limit

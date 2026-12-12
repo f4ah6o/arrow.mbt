@@ -249,6 +249,68 @@ test "LargeList writer retains Int64 child ranges and enforces exact body and va
 }
 
 ///|
+test "LargeList File and Stream enforce the body limit on sibling Utf8 dictionaries" {
+  let list : @arrow.DataType = LargeList(@arrow.Field::new("item", Null))
+  let dictionary : @arrow.DataType = Dictionary(Int8, Utf8, false)
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("list", list),
+    @arrow.Field::new("category", dictionary),
+  ])
+  let column = @arrow.ArrayData::new(
+    list,
+    1L,
+    buffers=[
+      @arrow.Buffer::new(
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+      ).view(),
+    ],
+    children=[@arrow.ArrayData::new(Null, 1L)],
+  )
+  let label = "seventeen letters"
+  let builder = @arrow.ArrayBuilder::new(Utf8)
+  builder.append(Some(@arrow.Text(label)))
+  let categories = @arrow.ArrayData::new(
+    dictionary,
+    1L,
+    buffers=[@arrow.Buffer::new(b"\x00").view()],
+    dictionary=builder.finish(),
+  )
+  let batch = @arrow.RecordBatch::new(schema, [column, categories])
+  // The record uses 16 bytes of list offsets and 8 bytes of padded indices.
+  // The dictionary uses 8 bytes of Utf8 offsets and 24 bytes of padded data.
+  let limits = { ..ReadLimits::default(), max_body_bytes: 32, }
+  for file in [false, true] {
+    let write = fn(limits : ReadLimits) -> Bytes raise @arrow.ArrowError {
+      if file {
+        write_file_with_limits(schema, [batch], [], limits)
+      } else {
+        write_stream_with_limits(schema, [batch], limits, emit_deltas=false)
+      }
+    }
+    let bytes = write(limits)
+    let input = @arrow.Buffer::new(bytes).view()
+    let mut offset = if file { 8 } else { 0 }
+    for (kind, body_size) in [(1L, 0), (2L, 32), (3L, 24)] {
+      let frame = frame_at(input, offset, limits).unwrap()
+      assert_eq((frame.kind, frame.body.length), (kind, body_size))
+      offset = frame.next
+    }
+    let data = if file {
+      read_file(bytes, limits~)
+    } else {
+      read_stream(bytes, limits~)
+    }
+    assert_eq(data.batches.length(), 1)
+    let values = data.batches[0].columns[1].dictionary.unwrap()
+    assert_eq(@arrow.StringArray::new(values).get(0L), Some(label))
+    let result = Ok(write({ ..limits, max_body_bytes: 31, })) catch {
+      error => Err(error)
+    }
+    assert_true(result is Err(LimitExceeded(_)))
+  }
+}
+
+///|
 test "LargeList writer rejects unsupported schemas in all writer modes" {
   let leaf = @arrow.Field::new("item", Utf8)
   let wide = @arrow.Field::new("large", LargeList(leaf))
