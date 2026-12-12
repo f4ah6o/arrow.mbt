@@ -4,6 +4,7 @@ test "FixedSizeList writer budgets selected rows, values and all three aligned b
     element in [
       @arrow.DataType::Integer(Int8),
       Integer(UInt8),
+      Integer(Int16),
       FloatingPoint(Half),
       FloatingPoint(Single),
       FloatingPoint(Double),
@@ -18,6 +19,10 @@ fn check_fixed_size_list_budget(element : @arrow.DataType) -> Unit raise {
   let (body_limit, values, selected_values) = match element {
     Integer(Int8) => (24, b"\x01\x02\x80\xad\x7f", b"\x80\xad\x7f")
     Integer(UInt8) => (24, b"\x01\x02\x00\x80\xff", b"\x00\x80\xff")
+    Integer(Int16) =>
+      (
+        24, b"\x01\x00\x02\x00\x00\x80\xad\xde\xff\x7f", b"\x00\x80\xad\xde\xff\x7f",
+      )
     FloatingPoint(Half) =>
       (
         24,
@@ -149,6 +154,7 @@ test "FixedSizeList width zero does not multiply or divide by its parent offset"
     element in [
       @arrow.DataType::Integer(Int8),
       Integer(UInt8),
+      Integer(Int16),
       FloatingPoint(Half),
       FloatingPoint(Single),
     ] {
@@ -194,7 +200,11 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     "unsigned",
     FixedSizeList(@arrow.Field::new("", Integer(UInt8)), 2),
   )
-  for field in [fixed, double, half, signed, unsigned] {
+  let signed16 = @arrow.Field::new(
+    "signed16",
+    FixedSizeList(@arrow.Field::new("", Integer(Int16)), 2),
+  )
+  for field in [fixed, double, half, signed, unsigned, signed16] {
     let schema = @arrow.Schema::new([field])
     assert_eq(read_file(write_file(schema, [])).schema, schema)
     assert_eq(read_stream(write_stream(schema, [])).schema, schema)
@@ -219,6 +229,9 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
     Struct([signed]),
     List(unsigned),
     Struct([unsigned]),
+    List(signed16),
+    Struct([signed16]),
+    LargeList(signed16),
     LargeList(signed),
     List(@arrow.Field::new("struct", Struct([signed]))),
     Struct([@arrow.Field::new("list", List(signed))]),
@@ -240,12 +253,21 @@ test "FixedSizeList rejects unsupported placement, leaves and writer modes with 
       ),
       false,
     ),
+    Map(
+      @arrow.Field::new(
+        "entries",
+        Struct([@arrow.Field::new("key", Utf8, nullable=false), signed16]),
+        nullable=false,
+      ),
+      false,
+    ),
     FixedSizeList(fixed, 1),
     FixedSizeList(half, 1),
     FixedSizeList(signed, 1),
     FixedSizeList(unsigned, 1),
+    FixedSizeList(@arrow.Field::new("", Integer(UInt16)), 0),
     FixedSizeList(@arrow.Field::new("", Integer(UInt16)), 1),
-    FixedSizeList(@arrow.Field::new("", Integer(Int16)), 1),
+    FixedSizeList(signed16, 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int32)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(Int64)), 1),
     FixedSizeList(@arrow.Field::new("", Integer(UInt32)), 1),
@@ -287,11 +309,17 @@ test "a top-level FixedSizeList does not admit nested FixedSizeList fields" {
     "nested_signed",
     FixedSizeList(@arrow.Field::new("item", Integer(Int8)), 1),
   )
+  let signed16 = @arrow.Field::new(
+    "nested_signed16",
+    FixedSizeList(@arrow.Field::new("item", Integer(Int16)), 1),
+  )
   let kinds : Array[@arrow.DataType] = [
     Struct([nested]),
     List(nested),
     Struct([signed]),
     List(signed),
+    Struct([signed16]),
+    List(signed16),
   ]
   for kind in kinds {
     let schema = @arrow.Schema::new([fixed, @arrow.Field::new("nested", kind)])
