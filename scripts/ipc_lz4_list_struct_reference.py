@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate LZ4 File and Feather V2 for List, LargeList and scalar Struct columns."""
+"""Gate LZ4 File and Feather V2 for scalar, List, LargeList and Struct columns."""
 
 import argparse
 import hashlib
@@ -19,6 +19,8 @@ from ipc_list_struct_writer_reference import duckdb_fixture, pyarrow_fixture
 from ipc_list_writer_reference import direct_large_list_fixture
 from ipc_lz4_file_reference import compare_buffers, output, record_bodies, require
 from ipc_schema import SchemaBuffer, schema_tables, wire_schema
+from ipc_struct_list_writer_reference import duckdb_fixture as duckdb_struct_list_fixture
+from ipc_struct_list_writer_reference import pyarrow_fixture as struct_list_fixture
 from ipc_struct_writer_reference import duckdb_fixture as duckdb_struct_fixture
 from ipc_struct_writer_reference import expected_layout, pyarrow_fixture as sliced_struct, verify_output
 from typed_array_reference import build_probe
@@ -68,7 +70,8 @@ def verify_file(command, compressed, raw, schema, batches, expected_wire, footer
     with pa.ipc.open_file(compressed) as reader:
         require(reader.schema.equals(schema, check_metadata=True), "compressed schema differs")
         require(reader.num_record_batches == len(batches), "compressed batch count differs")
-        for index in reversed(range(len(batches))):
+        indices = range(len(batches))
+        for index in (*reversed(indices), *indices):
             got = reader.get_batch(index)
             got.validate(full=True)
             want = batches[index]
@@ -328,6 +331,44 @@ def verify_scalar_structs(command):
     return len(compressed), len(raw)
 
 
+def verify_struct_list_members(command):
+    stream, schema, batches = duckdb_struct_list_fixture()
+    raw = output(command, "stream-to-file", stream)
+    compressed = output(command, "stream-to-file-lz4", stream)
+    expected_wire = wire_schema(stream, "stream")
+    require("raw" in verify_file(command, compressed, raw, schema, batches, expected_wire, []),
+            "expected raw fallback for the small DuckDB-Wasm buffers")
+    verify_repeated_index(command, compressed, schema, batches, expected_wire, [])
+
+    for name, mixed in (("large-list", False), ("mixed-list", True)):
+        schema, batches = struct_list_fixture(large=True, mixed=mixed, lz4=True)
+        direct = f"file-lz4-struct-{name}"
+        source = make_file(schema, batches)
+        expected_wire = wire_schema(source, "file")
+        footer = footer_metadata(source)
+        require_frames(source)
+        verify_repeated_index(command, source, schema, batches, expected_wire, footer)
+
+        direct_file = written_payload(invoke(command, "write", direct))
+        for compressed, raw, metadata in (
+            (direct_file, output(command, "file", direct_file), []),
+            (output(command, "file-lz4", source), output(command, "file", source), footer),
+        ):
+            kinds = verify_file(command, compressed, raw, schema, batches, expected_wire, metadata)
+            require(kinds == {"empty", "raw", "framed"}, f"{name}: expected all storage kinds")
+            first_body = next(record_bodies(compressed, True))
+            require(first_body[-1][8:12] == b"\x04\x22\x4d\x18",
+                    f"{name}: expected an LZ4 frame for the hidden string buffer")
+            verify_repeated_index(command, compressed, schema, batches, expected_wire, metadata)
+
+        source = make_file(schema, [])
+        direct_schema = written_payload(invoke(command, "write", direct + "-schema"))
+        verify_file(command, direct_schema, output(command, "file", direct_schema),
+                    schema, [], expected_wire, [])
+        verify_file(command, output(command, "file-lz4", source), output(command, "file", source),
+                    schema, [], expected_wire, footer_metadata(source))
+
+
 def verify(target):
     with TemporaryDirectory(prefix="arrow-ipc-lz4-list-struct-") as work:
         command = build_probe(Path(work), target, name="ipc")
@@ -371,6 +412,7 @@ def verify(target):
         scalar_compressed, scalar_raw = verify_scalar_lists(command)
         verify_large_list(command)
         struct_compressed, struct_raw = verify_scalar_structs(command)
+        verify_struct_list_members(command)
     print(f"{target}: 688-byte DuckDB Stream, sliced masks, PyArrow IPC File and Feather V2 "
           f"both directions, synthetic {len(compressed)}/{len(raw)} bytes ({len(compressed) / len(raw):.2%})",
           flush=True)
@@ -379,6 +421,8 @@ def verify(target):
     print(f"{target}: sliced LargeList<Utf8> direct output and PyArrow LZ4 File roundtrip", flush=True)
     print(f"{target}: canonicalized 744-byte DuckDB Struct, sliced scalar Struct, and pinned "
           f"49,618-byte Struct + List Feather; {struct_compressed}/{struct_raw} output bytes", flush=True)
+    print(f"{target}: DuckDB-Wasm Struct<List>, sliced Struct<LargeList> and mixed List widths "
+          "match PyArrow IPC File and Feather V2", flush=True)
 
 
 if __name__ == "__main__":

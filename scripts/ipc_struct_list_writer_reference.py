@@ -17,16 +17,15 @@ from ipc_struct_writer_reference import encode, verify_output
 from typed_array_reference import build_probe
 
 
-def pyarrow_fixture(*, large=False):
-    list_type = pa.large_list if large else pa.list_
-    offset_type = "q" if large else "i"
+def pyarrow_fixture(*, large=False, mixed=False, lz4=False):
     number = pa.field("要素", pa.int8(), metadata=pa.KeyValueMetadata([
         (b"tag", b"first"), (b"tag", b""),
     ]))
     text = pa.field("text", pa.large_string(), nullable=False, metadata={b"\xff": b"a\0b"})
-    numbers = pa.field("numbers", list_type(number), metadata={b"member": b"list"})
+    numbers = pa.field("numbers", (pa.large_list if large else pa.list_)(number),
+                       metadata={b"member": b"list"})
     code = pa.field("code", pa.int8(), nullable=False)
-    labels = pa.field("labels", list_type(text))
+    labels = pa.field("labels", (pa.large_list if large and not mixed else pa.list_)(text))
     summary = pa.field("summary", pa.struct([numbers, code, labels]),
                        metadata={b"parent": b"struct"})
     schema = pa.schema([summary], metadata={b"schema": b""})
@@ -35,6 +34,7 @@ def pyarrow_fixture(*, large=False):
         return pa.Array.from_buffers(pa.int8(), len(values), [mask, pa.py_buffer(values)])
 
     def list_array(field, offsets, mask, values):
+        offset_type = "q" if pa.types.is_large_list(field.type) else "i"
         return pa.Array.from_buffers(field.type, len(offsets) - 1, [
             pa.py_buffer(bytes([mask])),
             pa.py_buffer(struct.pack(f"<{len(offsets)}{offset_type}", *offsets)),
@@ -46,7 +46,8 @@ def pyarrow_fixture(*, large=False):
         list_array(numbers, [0, 2, 3, 4, 4], 0x0b, int8(b"abcd", pa.py_buffer(b"\x0e"))),
         int8(bytes([10, 20, 30, 40])),
         list_array(labels, [0, 1, 2, 2, 3], 0x07,
-                   pa.array(["日本語", "hidden", "tail"], type=pa.large_string())),
+                   pa.array(["日本語", "hidden" * (128 if lz4 else 1), "tail"],
+                            type=pa.large_string())),
     ])
     batch = pa.record_batch([column], schema=schema)
     batch.validate(full=True)
@@ -56,7 +57,10 @@ def pyarrow_fixture(*, large=False):
         {"numbers": None, "code": 30, "labels": []},
         {"numbers": [], "code": 40, "labels": None},
     ]
-    return schema, [batch, batch.slice(2, 0), batch.slice(4, 0)]
+    batches = [batch, batch.slice(2, 0), batch.slice(4, 0)]
+    if lz4:
+        batches.append(batch.slice(2, 2))
+    return schema, batches
 
 
 def duckdb_fixture():
@@ -117,9 +121,8 @@ def verify(target, fixtures, duckdb):
                         route = source if source == destination else f"{source}-to-{destination}"
                         result = written_payload(invoke(command, "roundtrip", route, fixture))
                         verify_output(result, destination, schema, expected, metadata)
-                    if name == "struct-large-list":
-                        route = "file-lz4" if source == "file" else "stream-deltas"
-                        verify_writer_guard(command, route, fixture)
+                    if name == "struct-large-list" and source == "stream":
+                        verify_writer_guard(command, "stream-deltas", fixture)
 
                 # Keep three levels of nonzero offsets up to the Writer boundary.
                 direct = "file-" + name if source == "file" else name

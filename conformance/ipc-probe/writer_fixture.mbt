@@ -41,6 +41,20 @@ fn writer_fixture(name : String) -> Bytes raise @arrow.ArrowError {
       schema_only=true,
     )
   }
+  if name == "file-lz4-struct-large-list" ||
+    name == "file-lz4-struct-mixed-list" ||
+    name == "file-lz4-struct-large-list-schema" ||
+    name == "file-lz4-struct-mixed-list-schema" {
+    return writer_struct_list_fixture(
+      true,
+      large=true,
+      mixed=name == "file-lz4-struct-mixed-list" ||
+        name == "file-lz4-struct-mixed-list-schema",
+      lz4=true,
+      schema_only=name == "file-lz4-struct-large-list-schema" ||
+        name == "file-lz4-struct-mixed-list-schema",
+    )
+  }
   for
     (suffix, element) in [
       ("-int8", @arrow.DataType::Integer(Int8)),

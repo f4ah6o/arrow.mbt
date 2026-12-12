@@ -161,8 +161,10 @@ fn WireBytes::finish_file(
 /// Supports the scalar types of `write_file` except BinaryView and Utf8View,
 /// as top-level fields, immediate elements of a top-level List or LargeList,
 /// or immediate members of a top-level Struct or a Struct inside a top-level List.
-/// LargeList uses normalized signed little-endian 64-bit offsets, with
-/// one zero offset for a zero-row batch.
+/// Top-level Struct columns may also mix immediate List and LargeList members
+/// of those scalar types with scalar members.
+/// List and LargeList use normalized signed little-endian 32- and 64-bit
+/// offsets respectively, with one zero offset for a zero-row batch.
 /// Top-level FixedSizeList columns support immediate signed and unsigned
 /// 8-, 16-, 32- and 64-bit integer elements and Float16, Float32 and Float64.
 /// Nonempty buffers are stored raw when a frame would not make them smaller.
@@ -194,13 +196,10 @@ fn write_lz4_file(
   for field in schema.fields {
     match field.data_type {
       FixedSizeList(_, _) => ()
-      List({ data_type: Struct(_), .. }) => ()
+      // The shared schema check validates the supported children and counts them.
+      List({ data_type: Struct(_), .. }) | Struct(_) => ()
       List(element) | LargeList(element) =>
         ignore(write_type_tag(element.data_type))
-      Struct(members) =>
-        for child in members {
-          ignore(write_type_tag(child.data_type))
-        }
       scalar => ignore(write_type_tag(scalar))
     }
   }
@@ -209,6 +208,7 @@ fn write_lz4_file(
     limits,
     allow_fixed_size_list=true,
     allow_large_list=true,
+    allow_struct_large_list=true,
   )
   if 1L + batches.length().to_int64() > limits.max_messages.to_int64() {
     raise @arrow.LimitExceeded("IPC writer message limit")

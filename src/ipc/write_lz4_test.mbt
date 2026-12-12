@@ -3,6 +3,17 @@ test "LZ4 file writer rejects unsupported nested, dictionary and view schemas wi
   let leaf = @arrow.Field::new("item", Utf8)
   let record = @arrow.Field::new("record", Struct([leaf]))
   let nested = @arrow.Field::new("nested", List(record))
+  let map : @arrow.DataType = Map(
+    @arrow.Field::new(
+      "entries",
+      Struct([
+        @arrow.Field::new("key", Utf8, nullable=false),
+        @arrow.Field::new("value", Utf8),
+      ]),
+      nullable=false,
+    ),
+    false,
+  )
   let kinds : Array[@arrow.DataType] = [
     LargeList(record),
     ListView(record),
@@ -33,25 +44,30 @@ test "LZ4 file writer rejects unsupported nested, dictionary and view schemas wi
     LargeListView(leaf),
     List(@arrow.Field::new("large list", LargeList(leaf))),
     Struct([record]),
-    Struct([@arrow.Field::new("list", List(leaf))]),
+    Struct([@arrow.Field::new("list", FixedSizeList(leaf, 1))]),
+    Struct([@arrow.Field::new("map", map)]),
     Struct([@arrow.Field::new("string view", Utf8View)]),
     Struct([@arrow.Field::new("binary view", BinaryView)]),
     Struct([@arrow.Field::new("dictionary", Dictionary(Int8, Utf8, false))]),
-    Map(
-      @arrow.Field::new(
-        "entries",
-        Struct([
-          @arrow.Field::new("key", Utf8, nullable=false),
-          @arrow.Field::new("value", Utf8),
-        ]),
-        nullable=false,
-      ),
-      false,
-    ),
+    map,
     Dictionary(Int8, Utf8, false),
     Utf8View,
     BinaryView,
   ]
+  let elements : ReadOnlyArray[@arrow.DataType] = [
+    List(leaf),
+    LargeList(leaf),
+    record.data_type,
+    Utf8View,
+    BinaryView,
+    Dictionary(Int8, Utf8, false),
+    map,
+  ]
+  for element in elements {
+    let item = @arrow.Field::new("item", element)
+    kinds.push(Struct([@arrow.Field::new("list", List(item))]))
+    kinds.push(Struct([@arrow.Field::new("list", LargeList(item))]))
+  }
   for kind in kinds {
     let schema = @arrow.Schema::new([@arrow.Field::new("values", kind)])
     assert_true(
