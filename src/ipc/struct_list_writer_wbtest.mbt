@@ -1,13 +1,23 @@
 ///|
-fn struct_list_budget_batch() -> @arrow.RecordBatch raise @arrow.ArrowError {
+fn struct_list_budget_batch(
+  large~ : Bool = false,
+) -> @arrow.RecordBatch raise @arrow.ArrowError {
   let make_list = fn(
     leaf : @arrow.ArrayData,
     offsets : ReadOnlyArray[Int64],
+    wide : Bool,
   ) -> @arrow.ArrayData raise @arrow.ArrowError {
+    let item = @arrow.Field::new("leaf", leaf.data_type)
+    let kind : @arrow.DataType = if wide { LargeList(item) } else { List(item) }
+    let width = if wide { 8 } else { 4 }
+    let wire = WireBytes::new(offsets.length() * width)
+    for offset in offsets {
+      wire.number(width, offset)
+    }
     @arrow.ArrayData::new(
-      List(@arrow.Field::new("leaf", leaf.data_type)),
+      kind,
       3L,
-      buffers=[map_test_offsets(offsets)],
+      buffers=[@arrow.Buffer::new(Bytes::from_array(wire.bytes[:])).view()],
       children=[leaf],
     ).slice(1L, 2L)
   }
@@ -16,10 +26,13 @@ fn struct_list_budget_batch() -> @arrow.RecordBatch raise @arrow.ArrowError {
       @arrow.Buffer::new(b"012345678").view(),
     ]).slice(1L, 8L),
     [0L, 1L, 4L, 6L],
+    large,
   )
-  let nulls = make_list(@arrow.ArrayData::new(Null, 10L).slice(2L, 8L), [
-    0L, 2L, 5L, 8L,
-  ])
+  let nulls = make_list(
+    @arrow.ArrayData::new(Null, 10L).slice(2L, 8L),
+    [0L, 2L, 5L, 8L],
+    false,
+  )
   let kind : @arrow.DataType = Struct([
     @arrow.Field::new("numbers", numbers.data_type),
     @arrow.Field::new("nulls", nulls.data_type),
@@ -33,6 +46,102 @@ fn struct_list_budget_batch() -> @arrow.RecordBatch raise @arrow.ArrowError {
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x01").view(), 2L),
   ).slice(1L, 1L)
   @arrow.RecordBatch::new(schema, [column])
+}
+
+///|
+test "Struct LargeList bounds mixed list members and container bytes" {
+  let batch = struct_list_budget_batch(large=true)
+  let schema = batch.schema
+  let limits = {
+    ..ReadLimits::default(),
+    max_rows: 1L,
+    max_fields: 6,
+    max_depth: 3,
+    max_values_per_batch: 9L,
+    max_body_bytes: 40,
+    max_messages: 2,
+  }
+  for file in [false, true] {
+    let write = fn(
+      limits : ReadLimits,
+      output_limit : Int32,
+      batches : ReadOnlyArray[@arrow.RecordBatch],
+    ) -> Bytes raise @arrow.ArrowError {
+      if file {
+        write_file_with_limits(schema, batches, [], limits, output_limit~)
+      } else {
+        write_stream_with_limits(
+          schema,
+          batches,
+          limits,
+          emit_deltas=false,
+          output_limit~,
+        )
+      }
+    }
+    for schema_only in [false, true] {
+      let batches : ReadOnlyArray[@arrow.RecordBatch] = if schema_only {
+        []
+      } else {
+        [batch]
+      }
+      let bytes = write(limits, IPC_WRITE_MAX_BYTES, batches)
+      let buffer = @arrow.Buffer::new(bytes).view()
+      let header_size = signed(buffer, if file { 12 } else { 4 }, 4).to_int()
+      let metadata_size = if file {
+        header_size.max(signed(buffer, bytes.length() - 10, 4).to_int())
+      } else {
+        header_size
+      }
+      let metadata_size = if batches.is_empty() {
+        metadata_size
+      } else {
+        metadata_size.max(304)
+      }
+      let exact = { ..limits, max_metadata_bytes: metadata_size, }
+      assert_eq(write(exact, bytes.length(), batches), bytes)
+      for
+        (tighter, cap) in [
+          (exact, bytes.length() - 1),
+          ({ ..exact, max_metadata_bytes: metadata_size - 1, }, bytes.length()),
+        ] {
+        assert_true(
+          (Ok(write(tighter, cap, batches)) catch { error => Err(error) })
+          is Err(LimitExceeded(_)),
+        )
+      }
+    }
+    let bytes = write(limits, IPC_WRITE_MAX_BYTES, [batch])
+    let decoded = if file {
+      read_file(bytes, limits~)
+    } else {
+      read_stream(bytes, limits~)
+    }
+    let parent = decoded.batches[0].columns[0]
+    assert_true(parent.is_physically_null(0L))
+    let numbers = parent.children[0]
+    assert_eq(
+      numbers.buffers[0].as_bytes_view().to_owned(),
+      b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00",
+    )
+    assert_eq(numbers.children[0].buffers[0].as_bytes_view().to_owned(), b"56")
+    for
+      tighter in [
+        { ..limits, max_rows: 0L, },
+        { ..limits, max_fields: 5, },
+        { ..limits, max_depth: 2, },
+        { ..limits, max_values_per_batch: 8L, },
+        { ..limits, max_body_bytes: 39, },
+        { ..limits, max_messages: 1, },
+      ] {
+      assert_true(
+        (Ok(write(tighter, IPC_WRITE_MAX_BYTES, [batch])) catch {
+          error => Err(error)
+        })
+        is Err(LimitExceeded(_)),
+      )
+    }
+  }
 }
 
 ///|
@@ -100,31 +209,42 @@ test "Struct with two Lists bounds physical rows, fields, depth, values and body
 }
 
 ///|
-test "Struct List record preflight counts six nodes and seven descriptors" {
-  let batch = struct_list_budget_batch()
-  let limits = {
-    ..ReadLimits::default(),
-    max_metadata_bytes: 304,
-    max_body_bytes: 32,
-  }
-  let block = WireBytes::new(344).write_batch_frame(batch.columns, 1L, limits)
-  assert_eq(block.metadata_size, 312L)
-  assert_eq(block.body_size, 32L)
-  for
-    (metadata, body, bytes) in [(303, 32, 344), (304, 31, 344), (304, 32, 343)] {
-    let output = WireBytes::new(bytes)
-    let tighter = {
-      ..limits,
-      max_metadata_bytes: metadata,
+test "Struct List and LargeList record preflight count six nodes and seven descriptors" {
+  for (large, body) in [(false, 32), (true, 40)] {
+    let batch = struct_list_budget_batch(large~)
+    let limits = {
+      ..ReadLimits::default(),
+      max_metadata_bytes: 304,
       max_body_bytes: body,
     }
-    assert_true(
-      (Ok(output.write_batch_frame(batch.columns, 1L, tighter)) catch {
-        error => Err(error)
-      })
-      is Err(LimitExceeded(_)),
+    let bytes = 312 + body
+    let block = WireBytes::new(bytes).write_batch_frame(
+      batch.columns,
+      1L,
+      limits,
     )
-    assert_eq(output.bytes.length(), 0)
+    assert_eq(block.metadata_size, 312L)
+    assert_eq(block.body_size, body.to_int64())
+    for
+      (metadata, body, bytes) in [
+        (303, body, bytes),
+        (304, body - 1, bytes),
+        (304, body, bytes - 1),
+      ] {
+      let output = WireBytes::new(bytes)
+      let tighter = {
+        ..limits,
+        max_metadata_bytes: metadata,
+        max_body_bytes: body,
+      }
+      assert_true(
+        (Ok(output.write_batch_frame(batch.columns, 1L, tighter)) catch {
+          error => Err(error)
+        })
+        is Err(LimitExceeded(_)),
+      )
+      assert_eq(output.bytes.length(), 0)
+    }
   }
 }
 

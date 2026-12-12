@@ -169,6 +169,7 @@ fn check_writer_schema(
   nested_dictionaries~ : Bool = false,
   allow_fixed_size_list~ : Bool = false,
   allow_large_list~ : Bool = false,
+  allow_struct_large_list~ : Bool = false,
 ) -> Unit raise @arrow.ArrowError {
   let mut fields_left = limits.max_fields
   for field in schema.fields {
@@ -223,7 +224,10 @@ fn check_writer_schema(
         )
         for child in members {
           match child.data_type {
-            List(element) => {
+            List(element) | LargeList(element) => {
+              if child.data_type is LargeList(_) && !allow_struct_large_list {
+                raise @arrow.Unsupported("IPC writer type")
+              }
               fields_left -= writer_field_count(1, 3, fields_left, limits)
               ignore(write_type_tag(element.data_type))
             }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Struct with scalar List members against PyArrow and raw DuckDB-Wasm IPC."""
+"""Check Struct with scalar List and LargeList members against PyArrow and DuckDB-Wasm."""
 
 import argparse
 from pathlib import Path
@@ -17,14 +17,16 @@ from ipc_struct_writer_reference import encode, verify_output
 from typed_array_reference import build_probe
 
 
-def pyarrow_fixture():
+def pyarrow_fixture(*, large=False):
+    list_type = pa.large_list if large else pa.list_
+    offset_type = "q" if large else "i"
     number = pa.field("要素", pa.int8(), metadata=pa.KeyValueMetadata([
         (b"tag", b"first"), (b"tag", b""),
     ]))
     text = pa.field("text", pa.large_string(), nullable=False, metadata={b"\xff": b"a\0b"})
-    numbers = pa.field("numbers", pa.list_(number), metadata={b"member": b"list"})
+    numbers = pa.field("numbers", list_type(number), metadata={b"member": b"list"})
     code = pa.field("code", pa.int8(), nullable=False)
-    labels = pa.field("labels", pa.list_(text))
+    labels = pa.field("labels", list_type(text))
     summary = pa.field("summary", pa.struct([numbers, code, labels]),
                        metadata={b"parent": b"struct"})
     schema = pa.schema([summary], metadata={b"schema": b""})
@@ -34,7 +36,8 @@ def pyarrow_fixture():
 
     def list_array(field, offsets, mask, values):
         return pa.Array.from_buffers(field.type, len(offsets) - 1, [
-            pa.py_buffer(bytes([mask])), pa.py_buffer(struct.pack(f"<{len(offsets)}i", *offsets)),
+            pa.py_buffer(bytes([mask])),
+            pa.py_buffer(struct.pack(f"<{len(offsets)}{offset_type}", *offsets)),
         ], children=[values])
 
     # Struct row 1 hides valid List data. The numbers List hides a physical
@@ -95,24 +98,36 @@ def duckdb_fixture():
     return payload, expected_schema, [batch]
 
 
-def verify(target, schema, batches, duckdb):
+def verify_writer_guard(command, route, payload):
+    result = invoke(command, "roundtrip", route, payload)
+    if (result.get("kind"), result.get("stage")) != ("unsupported", "roundtrip"):
+        raise ValueError(f"{route}: expected Writer refusal, got {result}")
+
+
+def verify(target, fixtures, duckdb):
     with TemporaryDirectory(prefix="arrow-ipc-struct-list-") as work:
         command = build_probe(Path(work), target, name="ipc")
         health_check(command)
-        for source in ("file", "stream"):
-            metadata = wire_schema(encode(source, schema, []), source)
-            for expected in (batches, []):
-                fixture = encode(source, schema, expected)
-                for destination in ("file", "stream"):
-                    route = source if source == destination else f"{source}-to-{destination}"
-                    result = written_payload(invoke(command, "roundtrip", route, fixture))
-                    verify_output(result, destination, schema, expected, metadata)
+        for name, schema, batches in fixtures:
+            for source in ("file", "stream"):
+                metadata = wire_schema(encode(source, schema, []), source)
+                for expected in (batches, []):
+                    fixture = encode(source, schema, expected)
+                    for destination in ("file", "stream"):
+                        route = source if source == destination else f"{source}-to-{destination}"
+                        result = written_payload(invoke(command, "roundtrip", route, fixture))
+                        verify_output(result, destination, schema, expected, metadata)
+                    if name == "struct-large-list":
+                        route = "file-lz4" if source == "file" else "stream-deltas"
+                        verify_writer_guard(command, route, fixture)
 
-            # Construct the same physical selection with three levels of
-            # nonzero offsets up to the MoonBit Writer entry point.
-            name = "file-struct-list" if source == "file" else "struct-list"
-            result = written_payload(invoke(command, "write", name))
-            verify_output(result, source, schema, batches, metadata)
+                # Keep three levels of nonzero offsets up to the Writer boundary.
+                direct = "file-" + name if source == "file" else name
+                result = written_payload(invoke(command, "write", direct))
+                verify_output(result, source, schema, batches, metadata)
+                if name == "struct-large-list":
+                    result = written_payload(invoke(command, "write", direct + "-schema"))
+                    verify_output(result, source, schema, [], metadata)
 
         payload, expected_schema, expected_batches = duckdb
         for destination, route in (("stream", "stream"), ("file", "stream-to-file")):
@@ -120,7 +135,8 @@ def verify(target, schema, batches, duckdb):
             verify_output(result, destination, expected_schema, expected_batches,
                           wire_schema(payload, "stream"))
         health_check(command)
-    print(f"{target}: Struct with scalar Lists matches PyArrow and raw DuckDB-Wasm", flush=True)
+    print(f"{target}: Struct with scalar List and LargeList matches PyArrow, List matches DuckDB-Wasm",
+          flush=True)
 
 
 def main():
@@ -131,10 +147,13 @@ def main():
         raise SystemExit(f"expected PyArrow {PYARROW_VERSION}, got {pa.__version__}")
     if f"moonc v{MOONC_VERSION} " not in checked(["moon", "version", "--all"]):
         raise SystemExit(f"expected MoonBit compiler {MOONC_VERSION}")
-    schema, batches = pyarrow_fixture()
+    fixtures = [
+        ("struct-list", *pyarrow_fixture()),
+        ("struct-large-list", *pyarrow_fixture(large=True)),
+    ]
     duckdb = duckdb_fixture()
     for target in ((args.target,) if args.target else TARGETS):
-        verify(target, schema, batches, duckdb)
+        verify(target, fixtures, duckdb)
 
 
 if __name__ == "__main__":
