@@ -83,12 +83,13 @@ fn array_offset(
 // A zero-row view can legally have an empty offsets buffer.
 fn list_child_range(
   column : @arrow.ArrayData,
+  width~ : Int32 = 4,
 ) -> (Int64, Int64) raise @arrow.ArrowError {
   if column.length == 0L {
     (0L, 0L)
   } else {
-    let first = array_offset(column, 0L, 4)
-    (first, array_offset(column, column.length, 4) - first)
+    let first = array_offset(column, 0L, width)
+    (first, array_offset(column, column.length, width) - first)
   }
 }
 
@@ -194,10 +195,11 @@ fn WriteBatch::column(
     Binary | Utf8 => self.variable(column, 4)
     LargeBinary | LargeUtf8 => self.variable(column, 8)
     BinaryView | Utf8View => self.view_column(column)
-    List(_) | Map(_, _) => {
+    List(_) | LargeList(_) | Map(_, _) => {
       // Offsets are child-logical positions, even for slots hidden by a null parent.
-      let (first, length) = list_child_range(column)
-      ignore(self.offsets(column, 4, first))
+      let width = if kind is LargeList(_) { 8 } else { 4 }
+      let (first, length) = list_child_range(column, width~)
+      ignore(self.offsets(column, width, first))
       self.column(column.children[0].slice(first, length))
     }
     FixedSizeList(_, width) => self.column(fixed_size_list_child(column, width))
@@ -329,6 +331,7 @@ fn WireBytes::write_batch_frame(
         BinaryView
         | Utf8View
         | List({ data_type: Struct(_), .. })
+        | LargeList(_)
         | Map(_, _) => true
         Struct(members) =>
           members.iter().any(child => child.data_type is List(_))
@@ -536,6 +539,10 @@ fn check_writer_batch(
         }
         values_left = writer_remaining_values(values_left, length, descendants)
       }
+      LargeList(_) => {
+        let (_, length) = list_child_range(column, width=8)
+        values_left = writer_remaining_values(values_left, length, 1L)
+      }
       Map(_, _) => {
         let (first, length) = list_child_range(column)
         // Check the selected range before using its length in the budget.
@@ -615,6 +622,7 @@ fn WireBytes::write_batches(
     limits,
     nested_dictionaries~,
     allow_fixed_size_list=!emit_deltas,
+    allow_large_list=!emit_deltas,
   )
   if emit_deltas && int64_dictionaries {
     raise @arrow.Unsupported("IPC writer requires Utf8 dictionary values")
@@ -641,7 +649,10 @@ fn WireBytes::write_batches(
     [],
     capacity=dictionary_fields.length(),
   )
-  let body_limit = if emit_deltas || preflight {
+  // A LargeList schema uses the body cap for sibling dictionary frames too.
+  let body_limit = if emit_deltas ||
+    preflight ||
+    schema.fields.iter().any(field => field.data_type is LargeList(_)) {
     limits.max_body_bytes
   } else {
     output.limit
@@ -741,6 +752,9 @@ fn new_ipc_output(limit~ : Int32 = IPC_WRITE_MAX_BYTES) -> WireBytes {
 /// including top-level BinaryView and Utf8View. Top-level standard List and Struct may
 /// contain scalar leaves, including List of scalar Struct and Struct with
 /// scalar or standard List-of-scalar members.
+/// Top-level LargeList columns support the same immediate scalar elements
+/// as standard List, with normalized little-endian Int64 offsets. LargeList
+/// is top-level only, and its element cannot be a dictionary or a View.
 /// Top-level Map columns use Utf8 keys and these same scalar value types.
 /// Their entries and keys must be physically non-null.
 /// Top-level FixedSizeList columns support immediate signed and unsigned
@@ -771,8 +785,8 @@ pub fn write_stream(
 /// deltas. Equal dictionaries are reused. A strict logical extension emits
 /// only the appended values when the default reader can merge them within
 /// its cumulative copy budget. Other changes emit full replacements.
-/// Returns Unsupported for top-level BinaryView, Utf8View, FixedSizeList or
-/// signed Int64 dictionaries, even without batches.
+/// Returns Unsupported for top-level BinaryView, Utf8View, FixedSizeList,
+/// LargeList or signed Int64 dictionaries, even without batches.
 pub fn write_stream_with_dictionary_deltas(
   schema : @arrow.Schema,
   batches : ReadOnlyArray[@arrow.RecordBatch],

@@ -89,6 +89,8 @@ fn WireBytes::prepare_footer(
 ///|
 /// Encodes a non-compressed IPC V5 File with footer-indexed record batches.
 /// Supports the same column types and limits as `write_stream`.
+/// Top-level LargeList columns use normalized signed 64-bit offsets and
+/// support the same immediate scalar elements as standard List.
 /// Top-level FixedSizeList columns support immediate signed and unsigned
 /// 8-, 16-, 32- and 64-bit integer elements and Float16, Float32 and Float64.
 /// Each dictionary field must have the same values in the same order in all batches.
@@ -157,6 +159,7 @@ fn WireBytes::finish_file(
 /// Supports the scalar types of `write_file` except BinaryView and Utf8View,
 /// as top-level fields, as elements of a top-level List, or as immediate
 /// members of a top-level Struct or a Struct inside a top-level List.
+/// Returns Unsupported for LargeList columns.
 /// Top-level FixedSizeList columns support immediate signed and unsigned
 /// 8-, 16-, 32- and 64-bit integer elements and Float16, Float32 and Float64.
 /// Nonempty buffers are stored raw when a frame would not make them smaller.

@@ -1,10 +1,28 @@
 ///|
 test "List writer slices physical buffers in child-logical coordinates" {
+  check_scalar_list_writer_slice(4)
+}
+
+///|
+test "LargeList writer slices physical buffers in child-logical coordinates" {
+  check_scalar_list_writer_slice(8)
+}
+
+///|
+fn check_scalar_list_writer_slice(width : Int32) -> Unit raise {
   let child = @arrow.Field::new("element", Integer(Int8), metadata=[
     { key: b"duplicate", value: Some(b"a"), },
     { key: b"duplicate", value: Some(b""), },
   ])
-  let kind : @arrow.DataType = List(child)
+  let kind : @arrow.DataType = if width == 8 {
+    LargeList(child)
+  } else {
+    List(child)
+  }
+  let offsets = WireBytes::new(56)
+  for offset in [1L, 2L, 3L, 5L, 5L, 6L, 7L] {
+    offsets.number(width, offset)
+  }
   let schema = @arrow.Schema::new([@arrow.Field::new("list", kind)])
   let values = @arrow.ArrayData::new(
     child.data_type,
@@ -16,11 +34,7 @@ test "List writer slices physical buffers in child-logical coordinates" {
   let parent = @arrow.ArrayData::new(
     kind,
     6L,
-    buffers=[
-      @arrow.Buffer::new(
-        b"\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\x07\x00\x00\x00",
-      ).view(),
-    ],
+    buffers=[@arrow.Buffer::new(Bytes::from_array(offsets.bytes[:])).view()],
     children=[values],
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x3b").view(), 6L),
   )
@@ -49,20 +63,26 @@ test "List writer slices physical buffers in child-logical coordinates" {
     assert_eq(list.offset, 0L)
     assert_true(list.is_physically_null(1L))
     assert_false(list.is_physically_null(2L))
-    assert_true(
-      list.buffers[0].as_bytes_view() ==
-      b"\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00"[:],
-    )
+    let expected = if width == 8 {
+      b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00"
+    } else {
+      b"\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00"
+    }
+    assert_true(list.buffers[0].as_bytes_view() == expected[:])
+    assert_true(list.validity.unwrap().buffer().as_bytes_view() == b"\x0d"[:])
     let selected = list.children[0]
     assert_eq(selected.length, 4L)
     assert_eq(selected.offset, 0L)
     assert_true(selected.buffers[0].as_bytes_view() == b"qCDZ"[:])
+    assert_true(
+      selected.validity.unwrap().buffer().as_bytes_view() == b"\x0e"[:],
+    )
     assert_true(selected.is_physically_null(0L))
     assert_false(selected.is_physically_null(1L))
     for i in 1..<=2 {
       let list = decoded[i].columns[0]
       assert_eq(list.length, 0L)
-      assert_true(list.buffers[0].as_bytes_view() == b"\x00\x00\x00\x00"[:])
+      assert_true(list.buffers[0].as_bytes_view() == expected[:width])
       assert_eq(list.children[0].length, 0L)
     }
   }
@@ -152,7 +172,8 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
     )
     // The Int8 FixedSizeList is supported only as a top-level column.
     if leaf_type != FixedSizeList(leaf, 2) &&
-      !(leaf_type is (List(_) | Dictionary(_, _, _) | Utf8View | BinaryView)) {
+      !(leaf_type
+      is (List(_) | LargeList(_) | Dictionary(_, _, _) | Utf8View | BinaryView)) {
       let schema = @arrow.Schema::new([@arrow.Field::new("outer", leaf_type)])
       assert_true(
         (Ok(write_stream(schema, [])) catch { error => Err(error) })
@@ -163,5 +184,178 @@ test "File and Stream reject out-of-scope List and other nested types at schema 
         is Err(Unsupported(_)),
       )
     }
+  }
+}
+
+///|
+test "LargeList writer retains Int64 child ranges and enforces exact body and value limits" {
+  let kind : @arrow.DataType = LargeList(@arrow.Field::new("leaf", Null))
+  let schema = @arrow.Schema::new([@arrow.Field::new("list", kind)])
+  // A bufferless Null child lets the offsets cross 32 bits without allocating
+  // a large array. Select 2^32 + 1 slots starting at 2^32 - 1.
+  let child = @arrow.ArrayData::new(Null, 8589934592L)
+  let column = @arrow.ArrayData::new(
+    kind,
+    1L,
+    buffers=[
+      @arrow.Buffer::new(
+        b"\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00",
+      ).view(),
+    ],
+    children=[child],
+    validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x00").view(), 1L),
+  )
+  let batch = @arrow.RecordBatch::new(schema, [column])
+  let limits = {
+    ..ReadLimits::default(),
+    max_rows: 1L,
+    max_fields: 2,
+    max_depth: 2,
+    max_body_bytes: 24, // padded parent validity and two Int64 offsets
+    max_values_per_batch: 4294967298L, // parent plus hidden child slots
+  }
+  for file in [false, true] {
+    let write = fn(limits : ReadLimits) -> Bytes raise @arrow.ArrowError {
+      if file {
+        write_file_with_limits(schema, [batch], [], limits)
+      } else {
+        write_stream_with_limits(schema, [batch], limits, emit_deltas=false)
+      }
+    }
+    let bytes = write(limits)
+    let data = if file {
+      read_file(bytes, limits~)
+    } else {
+      read_stream(bytes, limits~)
+    }
+    let list = data.batches[0].columns[0]
+    assert_true(list.is_physically_null(0L))
+    assert_eq(list.children[0].length, 4294967297L)
+    assert_true(
+      list.buffers[0].as_bytes_view() ==
+      b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"[:],
+    )
+    for
+      tighter in [
+        { ..limits, max_body_bytes: 23, },
+        { ..limits, max_values_per_batch: 4294967297L, },
+        { ..limits, max_fields: 1, },
+        { ..limits, max_depth: 1, },
+      ] {
+      let result = Ok(write(tighter)) catch { error => Err(error) }
+      assert_true(result is Err(LimitExceeded(_)))
+    }
+  }
+}
+
+///|
+test "LargeList File and Stream enforce the body limit on sibling Utf8 dictionaries" {
+  let list : @arrow.DataType = LargeList(@arrow.Field::new("item", Null))
+  let dictionary : @arrow.DataType = Dictionary(Int8, Utf8, false)
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("list", list),
+    @arrow.Field::new("category", dictionary),
+  ])
+  let column = @arrow.ArrayData::new(
+    list,
+    1L,
+    buffers=[
+      @arrow.Buffer::new(
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+      ).view(),
+    ],
+    children=[@arrow.ArrayData::new(Null, 1L)],
+  )
+  let label = "seventeen letters"
+  let builder = @arrow.ArrayBuilder::new(Utf8)
+  builder.append(Some(@arrow.Text(label)))
+  let categories = @arrow.ArrayData::new(
+    dictionary,
+    1L,
+    buffers=[@arrow.Buffer::new(b"\x00").view()],
+    dictionary=builder.finish(),
+  )
+  let batch = @arrow.RecordBatch::new(schema, [column, categories])
+  // The record uses 16 bytes of list offsets and 8 bytes of padded indices.
+  // The dictionary uses 8 bytes of Utf8 offsets and 24 bytes of padded data.
+  let limits = { ..ReadLimits::default(), max_body_bytes: 32, }
+  for file in [false, true] {
+    let write = fn(limits : ReadLimits) -> Bytes raise @arrow.ArrowError {
+      if file {
+        write_file_with_limits(schema, [batch], [], limits)
+      } else {
+        write_stream_with_limits(schema, [batch], limits, emit_deltas=false)
+      }
+    }
+    let bytes = write(limits)
+    let input = @arrow.Buffer::new(bytes).view()
+    let mut offset = if file { 8 } else { 0 }
+    for (kind, body_size) in [(1L, 0), (2L, 32), (3L, 24)] {
+      let frame = frame_at(input, offset, limits).unwrap()
+      assert_eq((frame.kind, frame.body.length), (kind, body_size))
+      offset = frame.next
+    }
+    let data = if file {
+      read_file(bytes, limits~)
+    } else {
+      read_stream(bytes, limits~)
+    }
+    assert_eq(data.batches.length(), 1)
+    let values = data.batches[0].columns[1].dictionary.unwrap()
+    assert_eq(@arrow.StringArray::new(values).get(0L), Some(label))
+    let result = Ok(write({ ..limits, max_body_bytes: 31, })) catch {
+      error => Err(error)
+    }
+    assert_true(result is Err(LimitExceeded(_)))
+  }
+}
+
+///|
+test "LargeList writer rejects unsupported schemas in all writer modes" {
+  let leaf = @arrow.Field::new("item", Utf8)
+  let wide = @arrow.Field::new("large", LargeList(leaf))
+  let schema = @arrow.Schema::new([wide])
+  assert_true(
+    (Ok(write_file_lz4(schema, [])) catch { error => Err(error) })
+    is Err(Unsupported(_)),
+  )
+  assert_true(
+    (Ok(write_stream_with_dictionary_deltas(schema, [])) catch {
+      error => Err(error)
+    })
+    is Err(Unsupported(_)),
+  )
+  let unsupported : Array[@arrow.DataType] = [
+    Struct([wide]),
+    List(wide),
+    FixedSizeList(wide, 1),
+    LargeList(wide),
+    List(@arrow.Field::new("struct", Struct([wide]))),
+    Map(
+      @arrow.Field::new(
+        "entries",
+        Struct([@arrow.Field::new("key", Utf8, nullable=false), wide]),
+        nullable=false,
+      ),
+      false,
+    ),
+    LargeList(@arrow.Field::new("item", Struct([leaf]))),
+    LargeList(@arrow.Field::new("item", Utf8View)),
+    LargeList(@arrow.Field::new("item", BinaryView)),
+    LargeList(@arrow.Field::new("item", Dictionary(Int8, Utf8, false))),
+    LargeList(
+      @arrow.Field::new("item", Dictionary(Int8, Integer(Int64), false)),
+    ),
+  ]
+  for kind in unsupported {
+    let schema = @arrow.Schema::new([@arrow.Field::new("outer", kind)])
+    assert_true(
+      (Ok(write_stream(schema, [])) catch { error => Err(error) })
+      is Err(Unsupported(_)),
+    )
+    assert_true(
+      (Ok(write_file(schema, [])) catch { error => Err(error) })
+      is Err(Unsupported(_)),
+    )
   }
 }

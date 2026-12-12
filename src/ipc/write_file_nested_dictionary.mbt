@@ -12,6 +12,7 @@ fn write_file_preflighted(
     limits,
     nested_dictionaries~,
     allow_fixed_size_list=true,
+    allow_large_list=true,
   )
   let (fields, nested_ids) = writer_dictionary_fields(schema)
   let dictionary_count = if batches.is_empty() { 0 } else { fields.length() }
