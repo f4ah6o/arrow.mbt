@@ -572,6 +572,13 @@ test "LZ4 FixedSizeList preflight counts sliced parent and child buffers" {
     24,
     48,
   )
+  check_fixed_size_list_lz4_budget(
+    Integer(Int16),
+    b"\x01\x00\x02\x00\x03\x00\x00\x80\xff\x7f\xfe\xfe\x34\x12\xad\xde\x56\x34",
+    b"\x00\x80\xff\x7f\xfe\xfe\x34\x12\xad\xde\x56\x34",
+    32,
+    56,
+  )
 }
 
 ///|
