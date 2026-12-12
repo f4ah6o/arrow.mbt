@@ -17,6 +17,8 @@ fn writer_struct_list_offsets(
 fn writer_struct_list_fixture(
   file : Bool,
   large~ : Bool = false,
+  mixed~ : Bool = false,
+  lz4~ : Bool = false,
   schema_only~ : Bool = false,
 ) -> Bytes raise @arrow.ArrowError {
   let number = @arrow.Field::new("要素", Integer(Int8), metadata=[
@@ -34,7 +36,8 @@ fn writer_struct_list_fixture(
   let numbers = @arrow.Field::new("numbers", numbers_type, metadata=[
     { key: b"member", value: Some(b"list"), },
   ])
-  let labels_type : @arrow.DataType = if large {
+  let labels_large = large && !mixed
+  let labels_type : @arrow.DataType = if labels_large {
     LargeList(text)
   } else {
     List(text)
@@ -51,7 +54,9 @@ fn writer_struct_list_fixture(
     metadata=[{ key: b"schema", value: Some(b""), }],
   )
   if schema_only {
-    return if file {
+    return if lz4 {
+      @ipc.write_file_lz4(schema, [])
+    } else if file {
       @ipc.write_file(schema, [])
     } else {
       @ipc.write_stream(schema, [])
@@ -71,22 +76,27 @@ fn writer_struct_list_fixture(
     Some(Text("before 2")),
     Some(Text("before 3")),
     Some(Text("日本語")),
-    Some(Text("hidden")),
+    Some(Text(if lz4 { "hidden".repeat(128) } else { "hidden" })),
     Some(Text("tail")),
     Some(Text("after")),
   ]).slice(1L, 7L)
-  let width = if large { 8 } else { 4 }
+  let numbers_width = if large { 8 } else { 4 }
+  let labels_width = if labels_large { 8 } else { 4 }
   let numbers_list = @arrow.ArrayData::new(
     numbers.data_type,
     7L,
-    buffers=[writer_struct_list_offsets([0, 1, 2, 4, 5, 6, 6, 7], width)],
+    buffers=[
+      writer_struct_list_offsets([0, 1, 2, 4, 5, 6, 6, 7], numbers_width),
+    ],
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\x6f").view(), 7L),
     children=[numbers_data],
   ).slice(1L, 6L)
   let labels_list = @arrow.ArrayData::new(
     labels.data_type,
     8L,
-    buffers=[writer_struct_list_offsets([0, 1, 2, 3, 4, 5, 5, 6, 7], width)],
+    buffers=[
+      writer_struct_list_offsets([0, 1, 2, 3, 4, 5, 5, 6, 7], labels_width),
+    ],
     validity=@arrow.Bitmap::new(@arrow.Buffer::new(b"\xbf").view(), 8L),
     children=[labels_data],
   ).slice(2L, 6L)
@@ -115,7 +125,10 @@ fn writer_struct_list_fixture(
     batch.slice(3L, 0L),
     @arrow.RecordBatch::new(schema, [empty]),
   ]
-  if file {
+  if lz4 {
+    let all = [..batches, batch.slice(3L, 2L)]
+    @ipc.write_file_lz4(schema, ReadOnlyArray::from_array(all[:]))
+  } else if file {
     @ipc.write_file(schema, batches)
   } else {
     @ipc.write_stream(schema, batches)
