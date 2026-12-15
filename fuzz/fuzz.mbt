@@ -23,7 +23,7 @@ pub fn fuzz_read_limits() -> @ipc.ReadLimits {
 }
 
 ///|
-fn next_range(u : @gen.Unstructured, lo : Int, hi : Int) -> Int {
+fn next_range(u : @gen.Unstructured, lo : Int32, hi : Int32) -> Int32 {
   if hi <= lo {
     return lo
   }
@@ -44,11 +44,14 @@ fn make_validity_bitmap(
       bytes[idx] = (bytes[idx].to_int() | bit).to_byte()
     }
   }
-  @arrow.Bitmap::new(@arrow.Buffer::new(Bytes::from_array(bytes[:])).view(), len.to_int64())
+  @arrow.Bitmap::new(
+    @arrow.Buffer::new(Bytes::from_array(bytes[:])).view(),
+    len.to_int64(),
+  )
 }
 
 ///|
-fn make_i32_offsets_buffer(offsets : Array[Int]) -> @arrow.BufferView {
+fn make_i32_offsets_buffer(offsets : Array[Int32]) -> @arrow.BufferView {
   let bytes = Bytes::makei(offsets.length() * 4, i => {
     let val = offsets[i / 4]
     (val >> (8 * (i % 4))).to_byte()
@@ -178,7 +181,11 @@ pub fn seed_dictionary_batches() -> (
   let dict_type : @arrow.DataType = Dictionary(UInt8, Utf8, false)
   let schema = try! @arrow.Schema::new([@arrow.Field::new("cat", dict_type)])
   let base_dict = try! build_utf8_array([Some("red"), Some("blue")])
-  let ext_dict = try! build_utf8_array([Some("red"), Some("blue"), Some("green")])
+  let ext_dict = try! build_utf8_array([
+    Some("red"),
+    Some("blue"),
+    Some("green"),
+  ])
   let first_col = try! @arrow.ArrayData::new(
     dict_type,
     3L,
@@ -199,12 +206,66 @@ pub fn seed_dictionary_batches() -> (
 }
 
 ///|
+/// Builds a RecordBatch with BinaryView and Utf8View columns covering empty,
+/// inline (<= 12 bytes), out-of-line (> 12 bytes), and null slots.
+pub fn seed_view_batch() -> (@arrow.Schema, @arrow.RecordBatch) {
+  let schema = try! @arrow.Schema::new([
+    @arrow.Field::new("bin_v", BinaryView),
+    @arrow.Field::new("str_v", Utf8View),
+  ])
+  let bin_b = try! @arrow.ArrayBuilder::new(BinaryView)
+  try! bin_b.append(Some(ByteString(b"")))
+  try! bin_b.append(Some(ByteString(b"short-bytes!")))
+  try! bin_b.append(Some(ByteString(b"out-of-line-binary-payload-012345")))
+  try! bin_b.append(None)
+  let str_b = try! @arrow.ArrayBuilder::new(Utf8View)
+  try! str_b.append(Some(Text("inline")))
+  try! str_b.append(None)
+  try! str_b.append(Some(Text("this string exceeds twelve inline bytes")))
+  try! str_b.append(Some(Text("")))
+  let batch = try! @arrow.RecordBatch::new(schema, [
+    try! bin_b.finish(),
+    try! str_b.finish(),
+  ])
+  (schema, batch)
+}
+
+///|
+/// Builds a Map(Struct(key: Utf8 non-null, value: Int64 nullable)) RecordBatch
+/// to seed IPC Stream, File, and LZ4 byte-mutation campaigns.
+pub fn seed_map_batch() -> (@arrow.Schema, @arrow.RecordBatch) {
+  let entry_type : @arrow.DataType = Struct([
+    try! @arrow.Field::new("key", Utf8, nullable=false),
+    try! @arrow.Field::new("value", Integer(Int64)),
+  ])
+  let map_type : @arrow.DataType = Map(
+    try! @arrow.Field::new("entries", entry_type, nullable=false),
+    false,
+  )
+  let schema = try! @arrow.Schema::new([@arrow.Field::new("props", map_type)])
+  let keys = try! build_utf8_array([Some("k1"), Some("k2"), Some("k3")])
+  let vals = try! build_int64_array([Some(100L), None, Some(-5L)])
+  let entries = try! @arrow.ArrayData::new(entry_type, 3L, children=[keys, vals])
+  let col = try! @arrow.ArrayData::new(
+    map_type,
+    3L,
+    validity=try! make_validity_bitmap([true, false, true]),
+    buffers=[make_i32_offsets_buffer([0, 2, 2, 3])],
+    children=[entries],
+  )
+  let batch = try! @arrow.RecordBatch::new(schema, [col])
+  (schema, batch)
+}
+
+///|
 /// Returns valid IPC Stream seeds (empty schema, scalar, nested, dictionary,
 /// dictionary-delta, and sliced batches) so the byte mutator reaches all paths.
 pub fn ipc_stream_seeds() -> Array[Bytes] {
   let (schema, batch) = seed_scalar_batch()
   let (nested_schema, nested_batch) = seed_nested_batch()
   let (dict_schema, dict_first, dict_second) = seed_dictionary_batches()
+  let (view_schema, view_batch) = seed_view_batch()
+  let (map_schema, map_batch) = seed_map_batch()
   let empty_schema = @arrow.Schema::new([])
   let sliced = try! batch.slice(1L, 2L)
   [
@@ -218,6 +279,8 @@ pub fn ipc_stream_seeds() -> Array[Bytes] {
     try! @ipc.write_stream_with_dictionary_deltas(dict_schema, [
       dict_first, dict_second,
     ]),
+    try! @ipc.write_stream(view_schema, [view_batch]),
+    try! @ipc.write_stream(map_schema, [map_batch]),
   ]
 }
 
@@ -228,6 +291,8 @@ pub fn ipc_file_seeds() -> Array[Bytes] {
   let (schema, batch) = seed_scalar_batch()
   let (nested_schema, nested_batch) = seed_nested_batch()
   let (dict_schema, dict_first, _) = seed_dictionary_batches()
+  let (view_schema, view_batch) = seed_view_batch()
+  let (map_schema, map_batch) = seed_map_batch()
   let empty_schema = @arrow.Schema::new([])
   let lz4_struct_schema = @arrow.Schema::new([nested_schema.fields[0]])
   let lz4_struct_batch = try! @arrow.RecordBatch::new(lz4_struct_schema, [
@@ -247,14 +312,19 @@ pub fn ipc_file_seeds() -> Array[Bytes] {
     try! @ipc.write_file_lz4(lz4_struct_schema, [lz4_struct_batch]),
     try! @ipc.write_file_lz4(lz4_list_schema, [lz4_list_batch]),
     try! @ipc.write_file(dict_schema, [dict_first]),
+    try! @ipc.write_file(view_schema, [view_batch]),
+    try! @ipc.write_file(map_schema, [map_batch]),
+    try! @ipc.write_file_lz4(map_schema, [map_batch]),
   ]
 }
 
 ///|
 /// Feedback-guided IPC Stream target: untrusted bytes must either decode into
 /// fully valid RecordBatches or raise a typed ArrowError without panicking.
-pub fn fuzz_ipc_stream_target(input : Bytes) -> (@fuzz.FuzzVerdict, Array[Int]) {
-  let features : Array[Int] = []
+pub fn fuzz_ipc_stream_target(
+  input : Bytes,
+) -> (@fuzz.FuzzVerdict, Array[Int32]) {
+  let features : Array[Int32] = []
   if input.length() == 0 {
     features.push(1)
   } else if input.length() >= 4 &&
@@ -315,8 +385,8 @@ pub fn fuzz_ipc_stream_target(input : Bytes) -> (@fuzz.FuzzVerdict, Array[Int]) 
 ///|
 /// Feedback-guided IPC File target: untrusted bytes must either decode into
 /// fully valid RecordBatches or raise a typed ArrowError without panicking.
-pub fn fuzz_ipc_file_target(input : Bytes) -> (@fuzz.FuzzVerdict, Array[Int]) {
-  let features : Array[Int] = []
+pub fn fuzz_ipc_file_target(input : Bytes) -> (@fuzz.FuzzVerdict, Array[Int32]) {
+  let features : Array[Int32] = []
   if input.length() >= 6 &&
     input[0] == b'A' &&
     input[1] == b'R' &&
@@ -393,7 +463,7 @@ pub fn scalar_rows_gen() -> @gen.Gen[Array[ScalarRow]] {
       None
     }
     let flag : Bool? = if u.next_bool() { Some(u.next_bool()) } else { None }
-    { id, label, flag }
+    { id, label, flag, }
   })
   @gen.array_of(row_gen, max_len=24)
 }
@@ -546,7 +616,9 @@ fn check_decoded_rows(
     let idx = i.to_int64()
     let got_id = ids.get(idx) catch {
       err =>
-        return Fail("\{label}: ids.get(\{i}) failed: \{format_arrow_error(err)}")
+        return Fail(
+          "\{label}: ids.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
     }
     if got_id != rows[i].id {
       return Fail("\{label}: id mismatch at row \{i}")
@@ -590,8 +662,8 @@ pub struct NestedRow {
 ///|
 pub struct NestedCase {
   rows : Array[NestedRow]
-  slice_offset : Int
-  slice_len : Int
+  slice_offset : Int32
+  slice_len : Int32
 }
 
 ///|
@@ -643,17 +715,13 @@ pub fn nested_case_gen() -> @gen.Gen[NestedCase] {
         pair_b,
       })
     }
-    let slice_offset = if count == 0 {
-      0
-    } else {
-      next_range(u, 0, count)
-    }
+    let slice_offset = if count == 0 { 0 } else { next_range(u, 0, count) }
     let slice_len = if slice_offset >= count {
       0
     } else {
       next_range(u, 0, count - slice_offset)
     }
-    { rows, slice_offset, slice_len }
+    { rows, slice_offset, slice_len, }
   })
 }
 
@@ -682,7 +750,7 @@ pub fn verify_nested_roundtrip(nc : NestedCase) -> @fuzz.FuzzVerdict {
   let struct_ns : Array[Int64?] = []
   let struct_ss : Array[String?] = []
   let list_flags : Array[Bool] = []
-  let list_offsets : Array[Int] = [0]
+  let list_offsets : Array[Int32] = [0]
   let list_all_items : Array[String?] = []
   let pair_flags : Array[Bool] = []
   let pair_items : Array[Int64?] = []
@@ -772,7 +840,8 @@ pub fn verify_nested_roundtrip(nc : NestedCase) -> @fuzz.FuzzVerdict {
   let stream_decoded = @ipc.read_stream(stream_bytes) catch {
     err => return Fail("nested read_stream failed: \{format_arrow_error(err)}")
   }
-  match check_nested_decoded("nested_stream", stream_decoded, schema, expected) {
+  match
+    check_nested_decoded("nested_stream", stream_decoded, schema, expected) {
     Pass => ()
     other => return other
   }
@@ -795,7 +864,8 @@ pub fn verify_nested_roundtrip(nc : NestedCase) -> @fuzz.FuzzVerdict {
       return Fail("nested write_file_lz4 failed: \{format_arrow_error(err)}")
   }
   let lz4_decoded = @ipc.read_file(lz4_bytes) catch {
-    err => return Fail("nested read_file(lz4) failed: \{format_arrow_error(err)}")
+    err =>
+      return Fail("nested read_file(lz4) failed: \{format_arrow_error(err)}")
   }
   check_nested_decoded("nested_file_lz4", lz4_decoded, schema, expected)
 }
@@ -826,7 +896,8 @@ fn check_nested_decoded(
       return Fail("\{label}: validate_full failed: \{format_arrow_error(err)}")
   }
   let rec_view = @arrow.NestedArray::new(batch.columns[0]) catch {
-    err => return Fail("\{label}: struct view failed: \{format_arrow_error(err)}")
+    err =>
+      return Fail("\{label}: struct view failed: \{format_arrow_error(err)}")
   }
   let list_view = @arrow.NestedArray::new(batch.columns[1]) catch {
     err => return Fail("\{label}: list view failed: \{format_arrow_error(err)}")
@@ -838,7 +909,10 @@ fn check_nested_decoded(
     let idx = i.to_int64()
     let row = expected[i]
     let got_rec = rec_view.get(idx) catch {
-      err => return Fail("\{label}: rec.get(\{i}) failed: \{format_arrow_error(err)}")
+      err =>
+        return Fail(
+          "\{label}: rec.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
     }
     if !row.struct_valid {
       if !(got_rec is None) {
@@ -849,19 +923,27 @@ fn check_nested_decoded(
         Some(Fields(fields)) => {
           let n_arr = @arrow.PrimitiveArray::signed(fields[0]) catch {
             err =>
-              return Fail("\{label}: struct.n view failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: struct.n view failed: \{format_arrow_error(err)}",
+              )
           }
           let s_arr = @arrow.StringArray::new(fields[1]) catch {
             err =>
-              return Fail("\{label}: struct.s view failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: struct.s view failed: \{format_arrow_error(err)}",
+              )
           }
           let got_n = n_arr.get(0L) catch {
             err =>
-              return Fail("\{label}: struct.n.get failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: struct.n.get failed: \{format_arrow_error(err)}",
+              )
           }
           let got_s = s_arr.get(0L) catch {
             err =>
-              return Fail("\{label}: struct.s.get failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: struct.s.get failed: \{format_arrow_error(err)}",
+              )
           }
           if got_n != row.struct_n || got_s != row.struct_s {
             return Fail("\{label}: struct value mismatch at row \{i}")
@@ -872,7 +954,10 @@ fn check_nested_decoded(
     }
 
     let got_list = list_view.get(idx) catch {
-      err => return Fail("\{label}: list.get(\{i}) failed: \{format_arrow_error(err)}")
+      err =>
+        return Fail(
+          "\{label}: list.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
     }
     if !row.list_valid {
       if !(got_list is None) {
@@ -886,12 +971,16 @@ fn check_nested_decoded(
           }
           let str_elems = @arrow.StringArray::new(elems) catch {
             err =>
-              return Fail("\{label}: list elem view failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: list elem view failed: \{format_arrow_error(err)}",
+              )
           }
           for j = 0; j < row.list_items.length(); j = j + 1 {
             let got_item = str_elems.get(j.to_int64()) catch {
               err =>
-                return Fail("\{label}: list elem get failed: \{format_arrow_error(err)}")
+                return Fail(
+                  "\{label}: list elem get failed: \{format_arrow_error(err)}",
+                )
             }
             if got_item != row.list_items[j] {
               return Fail("\{label}: list item mismatch at row \{i} elem \{j}")
@@ -903,7 +992,10 @@ fn check_nested_decoded(
     }
 
     let got_pair = fsl_view.get(idx) catch {
-      err => return Fail("\{label}: fsl.get(\{i}) failed: \{format_arrow_error(err)}")
+      err =>
+        return Fail(
+          "\{label}: fsl.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
     }
     if !row.pair_valid {
       if !(got_pair is None) {
@@ -917,15 +1009,21 @@ fn check_nested_decoded(
           }
           let int_elems = @arrow.PrimitiveArray::signed(elems) catch {
             err =>
-              return Fail("\{label}: fsl elem view failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: fsl elem view failed: \{format_arrow_error(err)}",
+              )
           }
           let ga = int_elems.get(0L) catch {
             err =>
-              return Fail("\{label}: fsl elem 0 get failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: fsl elem 0 get failed: \{format_arrow_error(err)}",
+              )
           }
           let gb = int_elems.get(1L) catch {
             err =>
-              return Fail("\{label}: fsl elem 1 get failed: \{format_arrow_error(err)}")
+              return Fail(
+                "\{label}: fsl elem 1 get failed: \{format_arrow_error(err)}",
+              )
           }
           if ga != row.pair_a || gb != row.pair_b {
             return Fail("\{label}: fsl value mismatch at row \{i}")
@@ -944,10 +1042,10 @@ fn check_nested_decoded(
 pub struct DictionaryCase {
   base_dict : Array[String?]
   delta_extra : Array[String?]
-  batch1_indices : Array[Int?]
-  batch2_indices : Array[Int?]
-  slice1_offset : Int
-  slice1_len : Int
+  batch1_indices : Array[Int32?]
+  batch2_indices : Array[Int32?]
+  slice1_offset : Int32
+  slice1_len : Int32
 }
 
 ///|
@@ -972,7 +1070,7 @@ pub fn dictionary_case_gen() -> @gen.Gen[DictionaryCase] {
       }
     }
     let b1_len = next_range(u, 0, 12)
-    let batch1_indices : Array[Int?] = []
+    let batch1_indices : Array[Int32?] = []
     for _ in 0..<b1_len {
       if u.next_bool() {
         batch1_indices.push(Some(next_range(u, 0, base_len - 1)))
@@ -982,7 +1080,7 @@ pub fn dictionary_case_gen() -> @gen.Gen[DictionaryCase] {
     }
     let combined_len = base_len + extra_len
     let b2_len = next_range(u, 0, 12)
-    let batch2_indices : Array[Int?] = []
+    let batch2_indices : Array[Int32?] = []
     for _ in 0..<b2_len {
       if u.next_bool() {
         batch2_indices.push(Some(next_range(u, 0, combined_len - 1)))
@@ -990,11 +1088,7 @@ pub fn dictionary_case_gen() -> @gen.Gen[DictionaryCase] {
         batch2_indices.push(None)
       }
     }
-    let slice1_offset = if b1_len == 0 {
-      0
-    } else {
-      next_range(u, 0, b1_len)
-    }
+    let slice1_offset = if b1_len == 0 { 0 } else { next_range(u, 0, b1_len) }
     let slice1_len = if slice1_offset >= b1_len {
       0
     } else {
@@ -1015,7 +1109,7 @@ pub fn dictionary_case_gen() -> @gen.Gen[DictionaryCase] {
 fn build_dict_column(
   dict_type : @arrow.DataType,
   dict_values : Array[String?],
-  indices : Array[Int?],
+  indices : Array[Int32?],
 ) -> @arrow.ArrayData raise @arrow.ArrowError {
   let dict_arr = build_utf8_array(dict_values)
   let flags : Array[Bool] = []
@@ -1043,7 +1137,7 @@ fn check_dict_batch(
   label : String,
   batch : @arrow.RecordBatch,
   dict_values : Array[String?],
-  indices : Array[Int?],
+  indices : Array[Int32?],
 ) -> @fuzz.FuzzVerdict {
   if batch.num_rows != indices.length().to_int64() {
     return Fail("\{label}: row count mismatch")
@@ -1066,18 +1160,25 @@ fn check_dict_batch(
       Some(idx) => dict_values[idx]
     }
     let got = view.get(i.to_int64()) catch {
-      err => return Fail("\{label}: dict.get(\{i}) failed: \{format_arrow_error(err)}")
+      err =>
+        return Fail(
+          "\{label}: dict.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
     }
     match (indices[i], got) {
       (None, None) => ()
       (Some(_), Some(Value(val_arr))) => {
         let s = @arrow.StringArray::new(val_arr) catch {
           err =>
-            return Fail("\{label}: dict string view failed: \{format_arrow_error(err)}")
+            return Fail(
+              "\{label}: dict string view failed: \{format_arrow_error(err)}",
+            )
         }
         let got_s = s.get(0L) catch {
           err =>
-            return Fail("\{label}: dict string get failed: \{format_arrow_error(err)}")
+            return Fail(
+              "\{label}: dict string get failed: \{format_arrow_error(err)}",
+            )
         }
         if got_s != expected_val {
           return Fail("\{label}: dict value mismatch at row \{i}")
@@ -1122,7 +1223,7 @@ pub fn verify_dictionary_roundtrip(dc : DictionaryCase) -> @fuzz.FuzzVerdict {
   let batch2 = @arrow.RecordBatch::new(schema, [col2]) catch {
     err => return Fail("dict batch2 failed: \{format_arrow_error(err)}")
   }
-  let expected1 : Array[Int?] = []
+  let expected1 : Array[Int32?] = []
   for i = dc.slice1_offset; i < dc.slice1_offset + dc.slice1_len; i = i + 1 {
     expected1.push(dc.batch1_indices[i])
   }
@@ -1221,4 +1322,429 @@ pub fn verify_dictionary_roundtrip(dc : DictionaryCase) -> @fuzz.FuzzVerdict {
     dc.base_dict,
     expected1,
   )
+}
+
+///|
+/// Structured generator for Utf8View and BinaryView batches spanning empty,
+/// inline (<= 12 bytes), out-of-line (> 12 bytes), nulls, and random slicing.
+pub struct ViewRow {
+  bin : Bytes?
+  text : String?
+}
+
+///|
+pub struct ViewCase {
+  rows : Array[ViewRow]
+  slice_offset : Int32
+  slice_len : Int32
+}
+
+///|
+pub fn view_case_gen() -> @gen.Gen[ViewCase] {
+  @gen.Gen::new(fn(u : @gen.Unstructured) -> ViewCase {
+    let count = next_range(u, 0, 14)
+    let rows : Array[ViewRow] = []
+    for _ in 0..<count {
+      let bin : Bytes? = if u.next_bool() {
+        let len = next_range(u, 0, 32)
+        Some(Bytes::makei(len, _ => u.next_byte()))
+      } else {
+        None
+      }
+      let text : String? = if u.next_bool() {
+        Some(u.next_ascii_string(max_len=32))
+      } else {
+        None
+      }
+      rows.push({ bin, text, })
+    }
+    let slice_offset = if count == 0 { 0 } else { next_range(u, 0, count) }
+    let slice_len = if slice_offset >= count {
+      0
+    } else {
+      next_range(u, 0, count - slice_offset)
+    }
+    { rows, slice_offset, slice_len, }
+  })
+}
+
+///|
+fn check_view_decoded(
+  label : String,
+  decoded : @ipc.IpcData,
+  schema : @arrow.Schema,
+  expected : Array[ViewRow],
+) -> @fuzz.FuzzVerdict {
+  if decoded.schema != schema {
+    return Fail("\{label}: schema mismatch")
+  }
+  if decoded.batches.length() != 1 {
+    return Fail("\{label}: expected 1 batch, got \{decoded.batches.length()}")
+  }
+  let batch = decoded.batches[0]
+  if batch.num_rows != expected.length().to_int64() {
+    return Fail("\{label}: row count mismatch")
+  }
+  let valid : Result[Unit, @arrow.ArrowError] = Ok(batch.validate_full()) catch {
+    err => Err(err)
+  }
+  match valid {
+    Ok(_) => ()
+    Err(err) =>
+      return Fail("\{label}: validate_full failed: \{format_arrow_error(err)}")
+  }
+  let bin_view = @arrow.BinaryArray::new(batch.columns[0]) catch {
+    err => return Fail("\{label}: bin view failed: \{format_arrow_error(err)}")
+  }
+  let str_view = @arrow.StringArray::new(batch.columns[1]) catch {
+    err => return Fail("\{label}: str view failed: \{format_arrow_error(err)}")
+  }
+  for i = 0; i < expected.length(); i = i + 1 {
+    let idx = i.to_int64()
+    let got_bin = bin_view.get(idx) catch {
+      err =>
+        return Fail(
+          "\{label}: bin.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
+    }
+    match (expected[i].bin, got_bin) {
+      (None, None) => ()
+      (Some(exp_b), Some(got_b)) =>
+        if got_b.as_bytes_view() != exp_b[:] {
+          return Fail("\{label}: binary view mismatch at row \{i}")
+        }
+      _ => return Fail("\{label}: binary view nullability mismatch at row \{i}")
+    }
+    let got_str = str_view.get(idx) catch {
+      err =>
+        return Fail(
+          "\{label}: str.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
+    }
+    if got_str != expected[i].text {
+      return Fail("\{label}: utf8 view mismatch at row \{i}")
+    }
+  }
+  Pass
+}
+
+///|
+/// Verifies BinaryView and Utf8View batches (with random slicing) across IPC
+/// Stream and uncompressed IPC File round-trips.
+pub fn verify_view_roundtrip(vc : ViewCase) -> @fuzz.FuzzVerdict {
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("bin_v", BinaryView),
+    @arrow.Field::new("str_v", Utf8View),
+  ]) catch {
+    err => return Fail("view schema failed: \{format_arrow_error(err)}")
+  }
+  let bin_builder = @arrow.ArrayBuilder::new(BinaryView) catch {
+    err => return Fail("bin view builder failed: \{format_arrow_error(err)}")
+  }
+  let str_builder = @arrow.ArrayBuilder::new(Utf8View) catch {
+    err => return Fail("str view builder failed: \{format_arrow_error(err)}")
+  }
+  for row in vc.rows {
+    let r1 : Result[Unit, @arrow.ArrowError] = Ok(
+      bin_builder.append(row.bin.map(fn(b) { @arrow.Scalar::ByteString(b) })),
+    ) catch {
+      err => Err(err)
+    }
+    match r1 {
+      Ok(_) => ()
+      Err(err) => return Fail("bin append failed: \{format_arrow_error(err)}")
+    }
+    let r2 : Result[Unit, @arrow.ArrowError] = Ok(
+      str_builder.append(row.text.map(fn(s) { @arrow.Scalar::Text(s) })),
+    ) catch {
+      err => Err(err)
+    }
+    match r2 {
+      Ok(_) => ()
+      Err(err) => return Fail("str append failed: \{format_arrow_error(err)}")
+    }
+  }
+  let bin_col = bin_builder.finish() catch {
+    err => return Fail("bin finish failed: \{format_arrow_error(err)}")
+  }
+  let str_col = str_builder.finish() catch {
+    err => return Fail("str finish failed: \{format_arrow_error(err)}")
+  }
+  let full_batch = @arrow.RecordBatch::new(schema, [bin_col, str_col]) catch {
+    err => return Fail("view batch failed: \{format_arrow_error(err)}")
+  }
+  let sliced = full_batch.slice(
+    vc.slice_offset.to_int64(),
+    vc.slice_len.to_int64(),
+  ) catch {
+    err => return Fail("view slice failed: \{format_arrow_error(err)}")
+  }
+  let expected : Array[ViewRow] = []
+  for i = vc.slice_offset; i < vc.slice_offset + vc.slice_len; i = i + 1 {
+    expected.push(vc.rows[i])
+  }
+
+  let stream_bytes = @ipc.write_stream(schema, [sliced]) catch {
+    err => return Fail("view write_stream failed: \{format_arrow_error(err)}")
+  }
+  let stream_decoded = @ipc.read_stream(stream_bytes) catch {
+    err => return Fail("view read_stream failed: \{format_arrow_error(err)}")
+  }
+  match check_view_decoded("view_stream", stream_decoded, schema, expected) {
+    Pass => ()
+    other => return other
+  }
+
+  let file_bytes = @ipc.write_file(schema, [sliced]) catch {
+    err => return Fail("view write_file failed: \{format_arrow_error(err)}")
+  }
+  let file_decoded = @ipc.read_file(file_bytes) catch {
+    err => return Fail("view read_file failed: \{format_arrow_error(err)}")
+  }
+  check_view_decoded("view_file", file_decoded, schema, expected)
+}
+
+///|
+/// Structured generator for Map(Struct(key: Utf8 non-null, value: Int64 nullable))
+/// batches with nullable map rows, variable entry counts, and random slicing.
+pub struct MapRow {
+  valid : Bool
+  entries : Array[(String, Int64?)]
+}
+
+///|
+pub struct MapCase {
+  rows : Array[MapRow]
+  slice_offset : Int32
+  slice_len : Int32
+}
+
+///|
+pub fn map_case_gen() -> @gen.Gen[MapCase] {
+  @gen.Gen::new(fn(u : @gen.Unstructured) -> MapCase {
+    let count = next_range(u, 0, 12)
+    let rows : Array[MapRow] = []
+    for _ in 0..<count {
+      let valid = u.next_bool()
+      let n_entries = next_range(u, 0, 5)
+      let entries : Array[(String, Int64?)] = []
+      for _ in 0..<n_entries {
+        let k = u.next_ascii_string(max_len=12)
+        let v : Int64? = if u.next_bool() { Some(u.next_int64()) } else { None }
+        entries.push((k, v))
+      }
+      rows.push({ valid, entries, })
+    }
+    let slice_offset = if count == 0 { 0 } else { next_range(u, 0, count) }
+    let slice_len = if slice_offset >= count {
+      0
+    } else {
+      next_range(u, 0, count - slice_offset)
+    }
+    { rows, slice_offset, slice_len, }
+  })
+}
+
+///|
+fn check_map_decoded(
+  label : String,
+  decoded : @ipc.IpcData,
+  schema : @arrow.Schema,
+  expected : Array[MapRow],
+) -> @fuzz.FuzzVerdict {
+  if decoded.schema != schema {
+    return Fail("\{label}: schema mismatch")
+  }
+  if decoded.batches.length() != 1 {
+    return Fail("\{label}: expected 1 batch, got \{decoded.batches.length()}")
+  }
+  let batch = decoded.batches[0]
+  if batch.num_rows != expected.length().to_int64() {
+    return Fail("\{label}: row count mismatch")
+  }
+  let valid : Result[Unit, @arrow.ArrowError] = Ok(batch.validate_full()) catch {
+    err => Err(err)
+  }
+  match valid {
+    Ok(_) => ()
+    Err(err) =>
+      return Fail("\{label}: validate_full failed: \{format_arrow_error(err)}")
+  }
+  let map_view = @arrow.NestedArray::new(batch.columns[0]) catch {
+    err => return Fail("\{label}: map view failed: \{format_arrow_error(err)}")
+  }
+  for i = 0; i < expected.length(); i = i + 1 {
+    let idx = i.to_int64()
+    let row = expected[i]
+    let got_row = map_view.get(idx) catch {
+      err =>
+        return Fail(
+          "\{label}: map.get(\{i}) failed: \{format_arrow_error(err)}",
+        )
+    }
+    if !row.valid {
+      if !(got_row is None) {
+        return Fail("\{label}: expected null map at row \{i}")
+      }
+    } else {
+      match got_row {
+        Some(Elements(entries_arr)) => {
+          if entries_arr.length != row.entries.length().to_int64() {
+            return Fail("\{label}: map entry count mismatch at row \{i}")
+          }
+          let entry_view = @arrow.NestedArray::new(entries_arr) catch {
+            err =>
+              return Fail(
+                "\{label}: map entry view failed: \{format_arrow_error(err)}",
+              )
+          }
+          for j = 0; j < row.entries.length(); j = j + 1 {
+            let (exp_k, exp_v) = row.entries[j]
+            let got_entry = entry_view.get(j.to_int64()) catch {
+              err =>
+                return Fail(
+                  "\{label}: map entry get failed: \{format_arrow_error(err)}",
+                )
+            }
+            match got_entry {
+              Some(Fields(fields)) => {
+                let k_arr = @arrow.StringArray::new(fields[0]) catch {
+                  err =>
+                    return Fail(
+                      "\{label}: map key view failed: \{format_arrow_error(err)}",
+                    )
+                }
+                let v_arr = @arrow.PrimitiveArray::signed(fields[1]) catch {
+                  err =>
+                    return Fail(
+                      "\{label}: map val view failed: \{format_arrow_error(err)}",
+                    )
+                }
+                let got_k = k_arr.get(0L) catch {
+                  err =>
+                    return Fail(
+                      "\{label}: map key get failed: \{format_arrow_error(err)}",
+                    )
+                }
+                let got_v = v_arr.get(0L) catch {
+                  err =>
+                    return Fail(
+                      "\{label}: map val get failed: \{format_arrow_error(err)}",
+                    )
+                }
+                if got_k != Some(exp_k) || got_v != exp_v {
+                  return Fail(
+                    "\{label}: map entry mismatch at row \{i} entry \{j}",
+                  )
+                }
+              }
+              _ =>
+                return Fail(
+                  "\{label}: expected map entry Fields at row \{i} entry \{j}",
+                )
+            }
+          }
+        }
+        _ => return Fail("\{label}: expected map Elements at row \{i}")
+      }
+    }
+  }
+  Pass
+}
+
+///|
+/// Verifies Map(Struct(key: Utf8, value: Int64?)) batches with slicing across
+/// IPC Stream, uncompressed File, and LZ4-compressed File round-trips.
+pub fn verify_map_roundtrip(mc : MapCase) -> @fuzz.FuzzVerdict {
+  let entry_type : @arrow.DataType = Struct([
+    try! @arrow.Field::new("key", Utf8, nullable=false),
+    try! @arrow.Field::new("value", Integer(Int64)),
+  ])
+  let map_type : @arrow.DataType = Map(
+    try! @arrow.Field::new("entries", entry_type, nullable=false),
+    false,
+  )
+  let schema = @arrow.Schema::new([@arrow.Field::new("props", map_type)]) catch {
+    err => return Fail("map schema failed: \{format_arrow_error(err)}")
+  }
+  let flags : Array[Bool] = []
+  let offsets : Array[Int32] = [0]
+  let all_keys : Array[String?] = []
+  let all_vals : Array[Int64?] = []
+  for row in mc.rows {
+    flags.push(row.valid)
+    for entry in row.entries {
+      let (k, v) = entry
+      all_keys.push(Some(k))
+      all_vals.push(v)
+    }
+    offsets.push(all_keys.length())
+  }
+  let keys_col = build_utf8_array(all_keys) catch {
+    err => return Fail("map keys failed: \{format_arrow_error(err)}")
+  }
+  let vals_col = build_int64_array(all_vals) catch {
+    err => return Fail("map vals failed: \{format_arrow_error(err)}")
+  }
+  let entries_col = @arrow.ArrayData::new(
+    entry_type,
+    all_keys.length().to_int64(),
+    children=[keys_col, vals_col],
+  ) catch {
+    err => return Fail("map entries failed: \{format_arrow_error(err)}")
+  }
+  let map_col = @arrow.ArrayData::new(
+    map_type,
+    mc.rows.length().to_int64(),
+    validity=make_validity_bitmap(flags) catch {
+      err => return Fail("map validity failed: \{format_arrow_error(err)}")
+    },
+    buffers=[make_i32_offsets_buffer(offsets)],
+    children=[entries_col],
+  ) catch {
+    err => return Fail("map col failed: \{format_arrow_error(err)}")
+  }
+  let full_batch = @arrow.RecordBatch::new(schema, [map_col]) catch {
+    err => return Fail("map batch failed: \{format_arrow_error(err)}")
+  }
+  let sliced = full_batch.slice(
+    mc.slice_offset.to_int64(),
+    mc.slice_len.to_int64(),
+  ) catch {
+    err => return Fail("map slice failed: \{format_arrow_error(err)}")
+  }
+  let expected : Array[MapRow] = []
+  for i = mc.slice_offset; i < mc.slice_offset + mc.slice_len; i = i + 1 {
+    expected.push(mc.rows[i])
+  }
+
+  let stream_bytes = @ipc.write_stream(schema, [sliced]) catch {
+    err => return Fail("map write_stream failed: \{format_arrow_error(err)}")
+  }
+  let stream_decoded = @ipc.read_stream(stream_bytes) catch {
+    err => return Fail("map read_stream failed: \{format_arrow_error(err)}")
+  }
+  match check_map_decoded("map_stream", stream_decoded, schema, expected) {
+    Pass => ()
+    other => return other
+  }
+
+  let file_bytes = @ipc.write_file(schema, [sliced]) catch {
+    err => return Fail("map write_file failed: \{format_arrow_error(err)}")
+  }
+  let file_decoded = @ipc.read_file(file_bytes) catch {
+    err => return Fail("map read_file failed: \{format_arrow_error(err)}")
+  }
+  match check_map_decoded("map_file", file_decoded, schema, expected) {
+    Pass => ()
+    other => return other
+  }
+
+  let lz4_bytes = @ipc.write_file_lz4(schema, [sliced]) catch {
+    err => return Fail("map write_file_lz4 failed: \{format_arrow_error(err)}")
+  }
+  let lz4_decoded = @ipc.read_file(lz4_bytes) catch {
+    err => return Fail("map read_file(lz4) failed: \{format_arrow_error(err)}")
+  }
+  check_map_decoded("map_file_lz4", lz4_decoded, schema, expected)
 }

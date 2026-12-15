@@ -98,6 +98,36 @@ fn main {
     all_ok = false
   }
 
+  let view_report = @fuzz.fuzz_typed(
+    @arrow_fuzz.view_case_gen(),
+    @arrow_fuzz.verify_view_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261220UL,
+      max_iterations=500,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=128,
+    ),
+  )
+  if !report_campaign("ipc_view_roundtrip", view_report) {
+    all_ok = false
+  }
+
+  let map_report = @fuzz.fuzz_typed(
+    @arrow_fuzz.map_case_gen(),
+    @arrow_fuzz.verify_map_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261221UL,
+      max_iterations=500,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=128,
+    ),
+  )
+  if !report_campaign("ipc_map_roundtrip", map_report) {
+    all_ok = false
+  }
+
   if !all_ok {
     abort("moon-fuzz campaign found a failure")
   }
