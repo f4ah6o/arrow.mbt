@@ -1,0 +1,8 @@
+import {
+  "f4ah6o/arrow-fuzz" @arrow_fuzz,
+  "f4ah6o/moon-fuzz" @fuzz,
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "js + native + wasm + wasm-gc"

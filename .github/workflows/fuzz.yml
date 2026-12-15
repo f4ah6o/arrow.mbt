@@ -1,0 +1,56 @@
+name: Fuzzing (moon-fuzz)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [native, js, wasm, wasm-gc]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: arrow.mbt
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: f4ah6o/moon-fuzz
+          path: moon-fuzz
+          persist-credentials: false
+      - if: matrix.target == 'js'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - name: Install MoonBit toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh -o "$RUNNER_TEMP/install-moonbit.sh"
+          bash "$RUNNER_TEMP/install-moonbit.sh"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Configure MoonBit workspace
+        shell: bash
+        run: |
+          printf 'members = ["arrow.mbt", "arrow.mbt/fuzz", "moon-fuzz"]\n' > moon.work
+      - name: Refresh registry and check fuzz suite
+        working-directory: arrow.mbt/fuzz
+        run: |
+          moon version --all
+          moon update
+          moon check --target "${{ matrix.target }}" --deny-warn
+      - name: Run moon-fuzz test suite
+        working-directory: arrow.mbt/fuzz
+        run: moon test --target "${{ matrix.target }}"
+      - name: Run extended Pure MoonBit fuzz campaign
+        if: matrix.target == 'native'
+        working-directory: arrow.mbt/fuzz
+        run: moon run cmd/main --target native

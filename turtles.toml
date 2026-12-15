@@ -1,0 +1,8 @@
+# turtles mutation testing configuration for f4ah6o/arrow.
+#
+# Run locally:
+#   turtles --dir . --target native --affected --jobs 4
+#   turtles --dir . --file src/bitmap.mbt --target native
+#   turtles --dir . --in-diff change.diff --target native --affected --jobs 4
+include = ["src/"]
+operators = ["comparison", "boolean", "arithmetic", "literal", "condition"]

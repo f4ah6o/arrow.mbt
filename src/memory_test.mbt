@@ -60,6 +60,9 @@ test "bitmap uses LSB-first numbering across byte and slice boundaries" {
     is Some(LimitExceeded(_)),
   )
   assert_true(
+    failure(() => @arrow.ValidityBitmap::all_valid(-1L)) is Some(Invalid(_)),
+  )
+  assert_true(
     failure(() => {
       @arrow.Bitmap::new(@arrow.Buffer::new(bytes).view(), 24L, bit_offset=1L)
     })

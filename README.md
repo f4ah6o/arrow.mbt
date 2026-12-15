@@ -128,3 +128,18 @@ moon test --target all
 - [CONFORMANCE.md](CONFORMANCE.md) — MoonArrow 参照ベースラインの測定結果
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Core API・IPC Reader/Writer の設計ドキュメント
 - [conformance/duckdb-wasm/README.md](conformance/duckdb-wasm/README.md) — DuckDB-Wasm との双方向互換性検証
+
+### ミューテーションテスト（`turtles`）とファジング（`moon-fuzz`）
+
+`turtles`（[`gpui-mbt/turtles.mbt`](https://github.com/gpui-mbt/turtles.mbt)）によるミューテーションテスト設定（`turtles.toml`）と、`moon-fuzz`（[`f4ah6o/moon-fuzz`](https://github.com/f4ah6o/moon-fuzz)）による Pure MoonBit ファジングスイート（`fuzz/`）を備えています。
+
+```sh
+# ミューテーションテスト（対象ファイル指定や --in-diff に対応）
+moon install f4ah6o/turtles/cmd/turtles@0.5.1
+turtles --dir . --file src/bitmap.mbt --target native --affected --jobs 4
+
+# Pure MoonBit ファジング（親ディレクトリに moon-fuzz を配置し moon.work で結合）
+printf 'members = ["arrow.mbt", "arrow.mbt/fuzz", "moon-fuzz"]\n' > ../moon.work
+moon -C fuzz test --target native
+moon -C fuzz run cmd/main --target native
+```
