@@ -282,3 +282,85 @@ test "dictionary delta writer rejects root Views before emitting a schema frame"
     }
   }
 }
+
+///|
+test "View writer budget checks descriptor, bitmap, metadata and payload limits" {
+  // 1. Descriptor limit: 2 rows require 32 descriptor bytes; body_left=31 must
+  // fail with the exact descriptor limit error before self.buffer(...).
+  let short_view = @arrow.ArrayData::new(BinaryView, 2L, buffers=[
+    view_test_descriptors([(b"a", 0, 0), (b"b", 0, 0)]),
+  ])
+  let desc_err : Result[Int64, @arrow.ArrowError] = Ok(
+    preflight_batch_size([short_view], 1024, 31, IPC_RECORD_METADATA_BASE),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(
+    desc_err is Err(LimitExceeded("IPC writer View descriptor limit")),
+  )
+
+  // 2. Inline-only View (size == 0) must not charge a payload buffer metadata entry.
+  // Exact metadata cost for inline-only View (160 bytes) + 8-byte prefix + 32-byte body = 200.
+  let inline_size = preflight_batch_size(
+    [short_view],
+    160,
+    32,
+    IPC_RECORD_METADATA_BASE,
+  )
+  assert_eq(inline_size, 200L)
+
+  // 3. Nullable View (9 rows with 1 null): bitmap is (9 + 7) / 8 = 2 bytes,
+  // padded to 8 bytes; descriptors are 9 * 16 = 144 bytes -> 152 body bytes total.
+  let nine_entries : Array[(Bytes, Int32, Int32)] = []
+  for _ in 0..<9 {
+    nine_entries.push((b"x", 0, 0))
+  }
+  let nullable_view = @arrow.ArrayData::new(
+    BinaryView,
+    9L,
+    validity=@arrow.Bitmap::new(view_test_buffer(b"\xfe\x01"), 9L),
+    buffers=[view_test_descriptors(nine_entries[:])],
+  )
+  // Exact body budget 152 succeeds; 151 fails (kills nulls==0, +->-, /->*).
+  ignore(
+    preflight_batch_size([nullable_view], 1024, 152, IPC_RECORD_METADATA_BASE),
+  )
+  let null_body_err : Result[Int64, @arrow.ArrowError] = Ok(
+    preflight_batch_size([nullable_view], 1024, 151, IPC_RECORD_METADATA_BASE),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(null_body_err is Err(LimitExceeded(_)))
+
+  // 4. First long value (> 12 bytes) requires 16 extra metadata bytes.
+  let long1 = b"1234567890123"
+  let one_long = @arrow.ArrayData::new(BinaryView, 1L, buffers=[
+    view_test_descriptors([(long1, 0, 0)]),
+    view_test_buffer(long1),
+  ])
+  // Metadata budget 160 leaves 0 after node+validity+desc+variadic -> < 16.
+  let meta_err : Result[Int64, @arrow.ArrowError] = Ok(
+    preflight_batch_size([one_long], 160, 64, IPC_RECORD_METADATA_BASE),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(
+    meta_err is Err(LimitExceeded("IPC writer View buffer metadata limit")),
+  )
+
+  // 5. Cumulative payload limit across two long values (13 + 13 = 26 bytes):
+  // 2 descriptors = 32 bytes; body_left = 50 -> remaining 18 fits 13, but
+  // second 13 exceeds 18 - 13 = 5 (while 13 <= 18 + 13).
+  let two_long = @arrow.ArrayData::new(BinaryView, 2L, buffers=[
+    view_test_descriptors([(long1, 0, 0), (long1, 0, 0)]),
+    view_test_buffer(long1),
+  ])
+  let payload_err : Result[Int64, @arrow.ArrowError] = Ok(
+    preflight_batch_size([two_long], 1024, 50, IPC_RECORD_METADATA_BASE),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(
+    payload_err is Err(LimitExceeded("IPC writer View payload limit")),
+  )
+}

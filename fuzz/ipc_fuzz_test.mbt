@@ -79,3 +79,35 @@ test "fuzz: dictionary batches round-trip through Stream, Delta Stream, and File
   )
   assert_eq(report.finding, None)
 }
+
+///|
+test "fuzz: BinaryView and Utf8View batches round-trip with slicing" {
+  let report = @fuzz.fuzz_typed(
+    @arrow-fuzz.view_case_gen(),
+    @arrow-fuzz.verify_view_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261220UL,
+      max_iterations=150,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=64,
+    ),
+  )
+  assert_eq(report.finding, None)
+}
+
+///|
+test "fuzz: Map batches round-trip through Stream, File, and LZ4 File" {
+  let report = @fuzz.fuzz_typed(
+    @arrow-fuzz.map_case_gen(),
+    @arrow-fuzz.verify_map_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261221UL,
+      max_iterations=150,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=64,
+    ),
+  )
+  assert_eq(report.finding, None)
+}

@@ -40,7 +40,7 @@ fn main {
 
   let file_report = @fuzz.fuzz_with_feedback(
     @arrow_fuzz.fuzz_ipc_file_target,
-    seeds=@arrow_fuzz.ipc_file_seeds(),
+    seeds=@arrow-fuzz.ipc_file_seeds(),
     config=@fuzz.FuzzConfig::new(
       seed=20261216UL,
       max_iterations=2000,
@@ -70,7 +70,7 @@ fn main {
 
   let nested_report = @fuzz.fuzz_typed(
     @arrow_fuzz.nested_case_gen(),
-    @arrow_fuzz.verify_nested_roundtrip,
+    @arrow-fuzz.verify_nested_roundtrip,
     config=@fuzz.FuzzConfig::new(
       seed=20261218UL,
       max_iterations=500,
@@ -85,7 +85,7 @@ fn main {
 
   let dict_report = @fuzz.fuzz_typed(
     @arrow_fuzz.dictionary_case_gen(),
-    @arrow_fuzz.verify_dictionary_roundtrip,
+    @arrow-fuzz.verify_dictionary_roundtrip,
     config=@fuzz.FuzzConfig::new(
       seed=20261219UL,
       max_iterations=500,
@@ -95,6 +95,36 @@ fn main {
     ),
   )
   if !report_campaign("ipc_dictionary_roundtrip", dict_report) {
+    all_ok = false
+  }
+
+  let view_report = @fuzz.fuzz_typed(
+    @arrow_fuzz.view_case_gen(),
+    @arrow-fuzz.verify_view_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261220UL,
+      max_iterations=500,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=128,
+    ),
+  )
+  if !report_campaign("ipc_view_roundtrip", view_report) {
+    all_ok = false
+  }
+
+  let map_report = @fuzz.fuzz_typed(
+    @arrow_fuzz.map_case_gen(),
+    @arrow-fuzz.verify_map_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261221UL,
+      max_iterations=500,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=128,
+    ),
+  )
+  if !report_campaign("ipc_map_roundtrip", map_report) {
     all_ok = false
   }
 
