@@ -47,3 +47,35 @@ test "fuzz: structured scalar batches round-trip through Stream, File, and LZ4 F
   )
   assert_eq(report.finding, None)
 }
+
+///|
+test "fuzz: nested Struct, List, and FixedSizeList batches round-trip with slicing and LZ4" {
+  let report = @fuzz.fuzz_typed(
+    @arrow-fuzz.nested_case_gen(),
+    @arrow-fuzz.verify_nested_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261218UL,
+      max_iterations=150,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=64,
+    ),
+  )
+  assert_eq(report.finding, None)
+}
+
+///|
+test "fuzz: dictionary batches round-trip through Stream, Delta Stream, and File" {
+  let report = @fuzz.fuzz_typed(
+    @arrow-fuzz.dictionary_case_gen(),
+    @arrow-fuzz.verify_dictionary_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261219UL,
+      max_iterations=150,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=64,
+    ),
+  )
+  assert_eq(report.finding, None)
+}

@@ -169,3 +169,61 @@ test "IPC compressed bodies budget every buffer before decompressing" {
     },
   )
 }
+
+///|
+test "IPC compression rejects unsupported method, short buffers and negative prefixes" {
+  // Build a RecordBatch table with BodyCompression(codec=0, method=1).
+  let wire = WireBytes::new(256)
+  let root = wire.reserve(4)
+  let batch = wire.table([0, 0, 0, 4])
+  wire.link(root, batch.pos)
+  let compression = wire.table([1, 1])
+  wire.put(compression.slots[0], 1, 0L) // LZ4_FRAME
+  wire.put(compression.slots[1], 1, 1L) // unsupported BodyCompressionMethod
+  wire.link(batch.slots[3], compression.pos)
+  let batch_table = Table::root(
+    @arrow.Buffer::new(Bytes::from_array(wire.bytes[:])).view(),
+  )
+  let method_result : Result[CompressionCodec?, @arrow.ArrowError] = Ok(
+    batch_compression(batch_table),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(method_result is Err(Unsupported("IPC compressed body")))
+
+  // Verify exact error messages for truncated and negative declared lengths.
+  let short_result : Result[@arrow.BufferView, @arrow.ArrowError] = Ok(
+    decompress_buffer(Lz4Frame, @arrow.Buffer::new(b"short").view()),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(
+    short_result is Err(Invalid("truncated IPC compressed buffer length")),
+  )
+
+  let neg_buf = wrapped_compressed_buffer(-2L, b"raw")
+  let neg_result : Result[@arrow.BufferView, @arrow.ArrowError] = Ok(
+    decompress_buffer(Lz4Frame, neg_buf),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(
+    neg_result is Err(Invalid("negative IPC compressed buffer length")),
+  )
+
+  // Ensure negative declared lengths are rejected during preflight budgeting
+  // rather than inflating remaining budget.
+  let empty = wrapped_compressed_buffer(-1L, b"")
+  let buffers = compressed_wire_buffers(neg_buf.length, empty.length)
+  let body = @arrow.Buffer::new(
+    neg_buf.as_bytes_view().to_owned() + empty.as_bytes_view().to_owned(),
+  ).view()
+  let budget_result : Result[Unit, @arrow.ArrowError] = Ok(
+    check_compressed_body(body, buffers, 64),
+  ) catch {
+    err => Err(err)
+  }
+  assert_true(
+    budget_result is Err(Invalid("negative IPC compressed buffer length")),
+  )
+}
