@@ -1,0 +1,76 @@
+name: Mutation testing (turtles)
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "Optional file path substring filter (e.g. src/bitmap.mbt)"
+        required: false
+        default: ""
+      fail_under:
+        description: "Optional minimum mutation score threshold (0..100)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  turtles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install MoonBit toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh -o "$RUNNER_TEMP/install-moonbit.sh"
+          bash "$RUNNER_TEMP/install-moonbit.sh"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Refresh MoonBit registry and install turtles
+        run: |
+          moon version --all
+          moon update
+          moon install f4ah6o/turtles/cmd/turtles@0.5.1
+          turtles --version
+      - name: Run diff-aware mutation testing (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git -c diff.suppressBlankEmpty=false diff \
+            --find-renames --relative --no-ext-diff --no-textconv --no-color \
+            --src-prefix=a/ --dst-prefix=b/ \
+            "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" \
+            -- . > "$RUNNER_TEMP/change.diff"
+          turtles --dir . \
+            --target native \
+            --in-diff "$RUNNER_TEMP/change.diff" \
+            --affected \
+            --jobs 4 \
+            --timeout-multiplier 3 \
+            --json "$RUNNER_TEMP/turtles-report.json"
+      - name: Run targeted or full mutation testing (manual)
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          TURTLES_FILE: ${{ inputs.file }}
+          TURTLES_FAIL_UNDER: ${{ inputs.fail_under }}
+        run: |
+          args=(--dir . --target native --affected --jobs 4 --timeout-multiplier 3 --json "$RUNNER_TEMP/turtles-report.json")
+          if [ -n "$TURTLES_FILE" ]; then
+            args+=(--file "$TURTLES_FILE")
+          fi
+          if [ -n "$TURTLES_FAIL_UNDER" ]; then
+            args+=(--fail-under "$TURTLES_FAIL_UNDER")
+          fi
+          turtles "${args[@]}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: turtles-report
+          path: ${{ runner.temp }}/turtles-report.json
+          if-no-files-found: warn
