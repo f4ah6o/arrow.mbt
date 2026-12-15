@@ -40,7 +40,7 @@ fn main {
 
   let file_report = @fuzz.fuzz_with_feedback(
     @arrow_fuzz.fuzz_ipc_file_target,
-    seeds=@arrow-fuzz.ipc_file_seeds(),
+    seeds=@arrow_fuzz.ipc_file_seeds(),
     config=@fuzz.FuzzConfig::new(
       seed=20261216UL,
       max_iterations=2000,
@@ -70,7 +70,7 @@ fn main {
 
   let nested_report = @fuzz.fuzz_typed(
     @arrow_fuzz.nested_case_gen(),
-    @arrow-fuzz.verify_nested_roundtrip,
+    @arrow_fuzz.verify_nested_roundtrip,
     config=@fuzz.FuzzConfig::new(
       seed=20261218UL,
       max_iterations=500,
@@ -85,7 +85,7 @@ fn main {
 
   let dict_report = @fuzz.fuzz_typed(
     @arrow_fuzz.dictionary_case_gen(),
-    @arrow-fuzz.verify_dictionary_roundtrip,
+    @arrow_fuzz.verify_dictionary_roundtrip,
     config=@fuzz.FuzzConfig::new(
       seed=20261219UL,
       max_iterations=500,
@@ -100,7 +100,7 @@ fn main {
 
   let view_report = @fuzz.fuzz_typed(
     @arrow_fuzz.view_case_gen(),
-    @arrow-fuzz.verify_view_roundtrip,
+    @arrow_fuzz.verify_view_roundtrip,
     config=@fuzz.FuzzConfig::new(
       seed=20261220UL,
       max_iterations=500,
@@ -115,7 +115,7 @@ fn main {
 
   let map_report = @fuzz.fuzz_typed(
     @arrow_fuzz.map_case_gen(),
-    @arrow-fuzz.verify_map_roundtrip,
+    @arrow_fuzz.verify_map_roundtrip,
     config=@fuzz.FuzzConfig::new(
       seed=20261221UL,
       max_iterations=500,
