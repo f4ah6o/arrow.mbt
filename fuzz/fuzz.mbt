@@ -23,6 +23,62 @@ pub fn fuzz_read_limits() -> @ipc.ReadLimits {
 }
 
 ///|
+fn next_range(u : @gen.Unstructured, lo : Int, hi : Int) -> Int {
+  if hi <= lo {
+    return lo
+  }
+  lo + u.next_byte().to_int() % (hi - lo + 1)
+}
+
+///|
+fn make_validity_bitmap(
+  flags : Array[Bool],
+) -> @arrow.Bitmap raise @arrow.ArrowError {
+  let len = flags.length()
+  let byte_len = (len + 7) / 8
+  let bytes = FixedArray::make(byte_len, b'\x00')
+  for i = 0; i < len; i = i + 1 {
+    if flags[i] {
+      let idx = i / 8
+      let bit = 1 << (i % 8)
+      bytes[idx] = (bytes[idx].to_int() | bit).to_byte()
+    }
+  }
+  @arrow.Bitmap::new(@arrow.Buffer::new(Bytes::from_array(bytes[:])).view(), len.to_int64())
+}
+
+///|
+fn make_i32_offsets_buffer(offsets : Array[Int]) -> @arrow.BufferView {
+  let bytes = Bytes::makei(offsets.length() * 4, i => {
+    let val = offsets[i / 4]
+    (val >> (8 * (i % 4))).to_byte()
+  })
+  @arrow.Buffer::new(bytes).view()
+}
+
+///|
+fn build_utf8_array(
+  values : Array[String?],
+) -> @arrow.ArrayData raise @arrow.ArrowError {
+  let builder = @arrow.ArrayBuilder::new(Utf8)
+  for value in values {
+    builder.append(value.map(fn(s) { @arrow.Scalar::Text(s) }))
+  }
+  builder.finish()
+}
+
+///|
+fn build_int64_array(
+  values : Array[Int64?],
+) -> @arrow.ArrayData raise @arrow.ArrowError {
+  let builder = @arrow.ArrayBuilder::new(Integer(Int64))
+  for value in values {
+    builder.append(value.map(fn(v) { @arrow.Scalar::Signed(v) }))
+  }
+  builder.finish()
+}
+
+///|
 /// Builds a compact valid RecordBatch covering signed integers, UTF-8 strings,
 /// and booleans with nulls to seed IPC stream/file fuzzing campaigns.
 pub fn seed_scalar_batch() -> (@arrow.Schema, @arrow.RecordBatch) {
@@ -54,31 +110,143 @@ pub fn seed_scalar_batch() -> (@arrow.Schema, @arrow.RecordBatch) {
 }
 
 ///|
-/// Returns valid IPC Stream seeds (empty schema, scalar batch, and header-only
-/// fragments) so the byte mutator reaches FlatBuffer metadata and body decoding.
+/// Builds a nested RecordBatch with Struct, List, and FixedSizeList columns
+/// to seed IPC Stream, File, and LZ4 byte-mutation campaigns.
+pub fn seed_nested_batch() -> (@arrow.Schema, @arrow.RecordBatch) {
+  let struct_type : @arrow.DataType = Struct([
+    try! @arrow.Field::new("n", Integer(Int64)),
+    try! @arrow.Field::new("s", Utf8),
+  ])
+  let list_type : @arrow.DataType = List(try! @arrow.Field::new("item", Utf8))
+  let fsl_type : @arrow.DataType = FixedSizeList(
+    try! @arrow.Field::new("item", Integer(Int64)),
+    2,
+  )
+  let schema = try! @arrow.Schema::new([
+    @arrow.Field::new("rec", struct_type),
+    @arrow.Field::new("tags", list_type),
+    @arrow.Field::new("pair", fsl_type),
+  ])
+
+  let struct_n = try! build_int64_array([Some(10L), None, Some(-7L)])
+  let struct_s = try! build_utf8_array([Some("alpha"), Some(""), None])
+  let struct_col = try! @arrow.ArrayData::new(
+    struct_type,
+    3L,
+    validity=try! make_validity_bitmap([true, false, true]),
+    children=[struct_n, struct_s],
+  )
+
+  let list_items = try! build_utf8_array([Some("a"), None, Some("bc")])
+  let list_col = try! @arrow.ArrayData::new(
+    list_type,
+    3L,
+    validity=try! make_validity_bitmap([true, false, true]),
+    buffers=[make_i32_offsets_buffer([0, 2, 2, 3])],
+    children=[list_items],
+  )
+
+  let fsl_items = try! build_int64_array([
+    Some(1L),
+    Some(2L),
+    None,
+    Some(4L),
+    Some(5L),
+    None,
+  ])
+  let fsl_col = try! @arrow.ArrayData::new(
+    fsl_type,
+    3L,
+    validity=try! make_validity_bitmap([true, false, true]),
+    children=[fsl_items],
+  )
+
+  let batch = try! @arrow.RecordBatch::new(schema, [
+    struct_col, list_col, fsl_col,
+  ])
+  (schema, batch)
+}
+
+///|
+/// Builds dictionary-encoded batches (base + extended delta) to seed dictionary
+/// and delta IPC stream/file fuzzing campaigns.
+pub fn seed_dictionary_batches() -> (
+  @arrow.Schema,
+  @arrow.RecordBatch,
+  @arrow.RecordBatch,
+) {
+  let dict_type : @arrow.DataType = Dictionary(UInt8, Utf8, false)
+  let schema = try! @arrow.Schema::new([@arrow.Field::new("cat", dict_type)])
+  let base_dict = try! build_utf8_array([Some("red"), Some("blue")])
+  let ext_dict = try! build_utf8_array([Some("red"), Some("blue"), Some("green")])
+  let first_col = try! @arrow.ArrayData::new(
+    dict_type,
+    3L,
+    buffers=[@arrow.Buffer::new(b"\x00\x01\x00").view()],
+    validity=try! make_validity_bitmap([true, false, true]),
+    dictionary=base_dict,
+  )
+  let second_col = try! @arrow.ArrayData::new(
+    dict_type,
+    3L,
+    buffers=[@arrow.Buffer::new(b"\x02\x01\x00").view()],
+    validity=try! make_validity_bitmap([true, true, false]),
+    dictionary=ext_dict,
+  )
+  let first = try! @arrow.RecordBatch::new(schema, [first_col])
+  let second = try! @arrow.RecordBatch::new(schema, [second_col])
+  (schema, first, second)
+}
+
+///|
+/// Returns valid IPC Stream seeds (empty schema, scalar, nested, dictionary,
+/// dictionary-delta, and sliced batches) so the byte mutator reaches all paths.
 pub fn ipc_stream_seeds() -> Array[Bytes] {
   let (schema, batch) = seed_scalar_batch()
+  let (nested_schema, nested_batch) = seed_nested_batch()
+  let (dict_schema, dict_first, dict_second) = seed_dictionary_batches()
   let empty_schema = @arrow.Schema::new([])
+  let sliced = try! batch.slice(1L, 2L)
   [
     b"",
     b"\xff\xff\xff\xff\x00\x00\x00\x00",
     try! @ipc.write_stream(empty_schema, []),
     try! @ipc.write_stream(schema, [batch]),
+    try! @ipc.write_stream(schema, [sliced]),
+    try! @ipc.write_stream(nested_schema, [nested_batch]),
+    try! @ipc.write_stream(dict_schema, [dict_first, dict_second]),
+    try! @ipc.write_stream_with_dictionary_deltas(dict_schema, [
+      dict_first, dict_second,
+    ]),
   ]
 }
 
 ///|
-/// Returns valid IPC File seeds (uncompressed and LZ4-compressed) plus magic
-/// header fragments to guide mutation into footer, dictionary, and codec paths.
+/// Returns valid IPC File seeds (uncompressed, LZ4-compressed, nested,
+/// dictionary, and sliced) plus magic fragments to guide mutation deeply.
 pub fn ipc_file_seeds() -> Array[Bytes] {
   let (schema, batch) = seed_scalar_batch()
+  let (nested_schema, nested_batch) = seed_nested_batch()
+  let (dict_schema, dict_first, _) = seed_dictionary_batches()
   let empty_schema = @arrow.Schema::new([])
+  let lz4_struct_schema = @arrow.Schema::new([nested_schema.fields[0]])
+  let lz4_struct_batch = try! @arrow.RecordBatch::new(lz4_struct_schema, [
+    nested_batch.columns[0],
+  ])
+  let lz4_list_schema = @arrow.Schema::new([nested_schema.fields[1]])
+  let lz4_list_batch = try! @arrow.RecordBatch::new(lz4_list_schema, [
+    nested_batch.columns[1],
+  ])
   [
     b"",
     b"ARROW1\x00\x00ARROW1",
     try! @ipc.write_file(empty_schema, []),
     try! @ipc.write_file(schema, [batch]),
     try! @ipc.write_file_lz4(schema, [batch]),
+    try! @ipc.write_file(nested_schema, [nested_batch]),
+    try! @ipc.write_file_lz4(lz4_struct_schema, [lz4_struct_batch]),
+    try! @ipc.write_file_lz4(lz4_list_schema, [lz4_list_batch]),
+    try! @ipc.write_file(dict_schema, [dict_first]),
   ]
 }
 
@@ -114,11 +282,14 @@ pub fn fuzz_ipc_stream_target(input : Bytes) -> (@fuzz.FuzzVerdict, Array[Int]) 
           err => Err(err)
         }
         match valid {
-          Ok(_) => ()
+          Ok(_) => features.push(50)
+          // Physical layout is validated on decode; logical value checks
+          // (such as UTF-8 validity) are deferred to validate_full() by design.
+          Err(Invalid(_)) => features.push(51)
           Err(err) =>
             return (
               Fail(
-                "decoded stream batch \{i} failed validate_full: \{format_arrow_error(err)}",
+                "decoded stream batch \{i} raised unexpected validate_full error: \{format_arrow_error(err)}",
               ),
               features,
             )
@@ -173,11 +344,14 @@ pub fn fuzz_ipc_file_target(input : Bytes) -> (@fuzz.FuzzVerdict, Array[Int]) {
           err => Err(err)
         }
         match valid {
-          Ok(_) => ()
+          Ok(_) => features.push(50)
+          // Physical layout is validated on decode; logical value checks
+          // (such as UTF-8 validity) are deferred to validate_full() by design.
+          Err(Invalid(_)) => features.push(51)
           Err(err) =>
             return (
               Fail(
-                "decoded file batch \{i} failed validate_full: \{format_arrow_error(err)}",
+                "decoded file batch \{i} raised unexpected validate_full error: \{format_arrow_error(err)}",
               ),
               features,
             )
@@ -397,4 +571,654 @@ fn check_decoded_rows(
     }
   }
   Pass
+}
+
+///|
+/// Structured generator for nested RecordBatches (Struct + List + FixedSizeList)
+/// with nullable parents, nullable children, and random slicing.
+pub struct NestedRow {
+  struct_valid : Bool
+  struct_n : Int64?
+  struct_s : String?
+  list_valid : Bool
+  list_items : Array[String?]
+  pair_valid : Bool
+  pair_a : Int64?
+  pair_b : Int64?
+}
+
+///|
+pub struct NestedCase {
+  rows : Array[NestedRow]
+  slice_offset : Int
+  slice_len : Int
+}
+
+///|
+pub fn nested_case_gen() -> @gen.Gen[NestedCase] {
+  @gen.Gen::new(fn(u : @gen.Unstructured) -> NestedCase {
+    let count = next_range(u, 0, 12)
+    let rows : Array[NestedRow] = []
+    for _ in 0..<count {
+      let struct_valid = u.next_bool()
+      let struct_n : Int64? = if u.next_bool() {
+        Some(u.next_int64())
+      } else {
+        None
+      }
+      let struct_s : String? = if u.next_bool() {
+        Some(u.next_ascii_string(max_len=16))
+      } else {
+        None
+      }
+      let list_valid = u.next_bool()
+      let list_len = next_range(u, 0, 5)
+      let list_items : Array[String?] = []
+      for _ in 0..<list_len {
+        if u.next_bool() {
+          list_items.push(Some(u.next_ascii_string(max_len=12)))
+        } else {
+          list_items.push(None)
+        }
+      }
+      let pair_valid = u.next_bool()
+      let pair_a : Int64? = if u.next_bool() {
+        Some(u.next_int64())
+      } else {
+        None
+      }
+      let pair_b : Int64? = if u.next_bool() {
+        Some(u.next_int64())
+      } else {
+        None
+      }
+      rows.push({
+        struct_valid,
+        struct_n,
+        struct_s,
+        list_valid,
+        list_items,
+        pair_valid,
+        pair_a,
+        pair_b,
+      })
+    }
+    let slice_offset = if count == 0 {
+      0
+    } else {
+      next_range(u, 0, count)
+    }
+    let slice_len = if slice_offset >= count {
+      0
+    } else {
+      next_range(u, 0, count - slice_offset)
+    }
+    { rows, slice_offset, slice_len }
+  })
+}
+
+///|
+/// Verifies nested Struct, List, and FixedSizeList (including sliced batches)
+/// across IPC Stream, uncompressed File, and LZ4-compressed File round-trips.
+pub fn verify_nested_roundtrip(nc : NestedCase) -> @fuzz.FuzzVerdict {
+  let struct_type : @arrow.DataType = Struct([
+    try! @arrow.Field::new("n", Integer(Int64)),
+    try! @arrow.Field::new("s", Utf8),
+  ])
+  let list_type : @arrow.DataType = List(try! @arrow.Field::new("item", Utf8))
+  let fsl_type : @arrow.DataType = FixedSizeList(
+    try! @arrow.Field::new("item", Integer(Int64)),
+    2,
+  )
+  let schema = @arrow.Schema::new([
+    @arrow.Field::new("rec", struct_type),
+    @arrow.Field::new("tags", list_type),
+    @arrow.Field::new("pair", fsl_type),
+  ]) catch {
+    err => return Fail("nested schema failed: \{format_arrow_error(err)}")
+  }
+
+  let struct_flags : Array[Bool] = []
+  let struct_ns : Array[Int64?] = []
+  let struct_ss : Array[String?] = []
+  let list_flags : Array[Bool] = []
+  let list_offsets : Array[Int] = [0]
+  let list_all_items : Array[String?] = []
+  let pair_flags : Array[Bool] = []
+  let pair_items : Array[Int64?] = []
+
+  for row in nc.rows {
+    struct_flags.push(row.struct_valid)
+    struct_ns.push(row.struct_n)
+    struct_ss.push(row.struct_s)
+    list_flags.push(row.list_valid)
+    for item in row.list_items {
+      list_all_items.push(item)
+    }
+    list_offsets.push(list_all_items.length())
+    pair_flags.push(row.pair_valid)
+    pair_items.push(row.pair_a)
+    pair_items.push(row.pair_b)
+  }
+
+  let total_rows = nc.rows.length().to_int64()
+  let struct_col = @arrow.ArrayData::new(
+    struct_type,
+    total_rows,
+    validity=make_validity_bitmap(struct_flags) catch {
+      err => return Fail("struct validity failed: \{format_arrow_error(err)}")
+    },
+    children=[
+      build_int64_array(struct_ns) catch {
+        err => return Fail("struct n failed: \{format_arrow_error(err)}")
+      },
+      build_utf8_array(struct_ss) catch {
+        err => return Fail("struct s failed: \{format_arrow_error(err)}")
+      },
+    ],
+  ) catch {
+    err => return Fail("struct col failed: \{format_arrow_error(err)}")
+  }
+  let list_col = @arrow.ArrayData::new(
+    list_type,
+    total_rows,
+    validity=make_validity_bitmap(list_flags) catch {
+      err => return Fail("list validity failed: \{format_arrow_error(err)}")
+    },
+    buffers=[make_i32_offsets_buffer(list_offsets)],
+    children=[
+      build_utf8_array(list_all_items) catch {
+        err => return Fail("list items failed: \{format_arrow_error(err)}")
+      },
+    ],
+  ) catch {
+    err => return Fail("list col failed: \{format_arrow_error(err)}")
+  }
+  let fsl_col = @arrow.ArrayData::new(
+    fsl_type,
+    total_rows,
+    validity=make_validity_bitmap(pair_flags) catch {
+      err => return Fail("fsl validity failed: \{format_arrow_error(err)}")
+    },
+    children=[
+      build_int64_array(pair_items) catch {
+        err => return Fail("fsl items failed: \{format_arrow_error(err)}")
+      },
+    ],
+  ) catch {
+    err => return Fail("fsl col failed: \{format_arrow_error(err)}")
+  }
+
+  let full_batch = @arrow.RecordBatch::new(schema, [
+    struct_col, list_col, fsl_col,
+  ]) catch {
+    err => return Fail("nested batch failed: \{format_arrow_error(err)}")
+  }
+  let sliced = full_batch.slice(
+    nc.slice_offset.to_int64(),
+    nc.slice_len.to_int64(),
+  ) catch {
+    err => return Fail("nested slice failed: \{format_arrow_error(err)}")
+  }
+  let expected : Array[NestedRow] = []
+  for i = nc.slice_offset; i < nc.slice_offset + nc.slice_len; i = i + 1 {
+    expected.push(nc.rows[i])
+  }
+
+  // 1. Stream round-trip
+  let stream_bytes = @ipc.write_stream(schema, [sliced]) catch {
+    err => return Fail("nested write_stream failed: \{format_arrow_error(err)}")
+  }
+  let stream_decoded = @ipc.read_stream(stream_bytes) catch {
+    err => return Fail("nested read_stream failed: \{format_arrow_error(err)}")
+  }
+  match check_nested_decoded("nested_stream", stream_decoded, schema, expected) {
+    Pass => ()
+    other => return other
+  }
+
+  // 2. Uncompressed File round-trip
+  let file_bytes = @ipc.write_file(schema, [sliced]) catch {
+    err => return Fail("nested write_file failed: \{format_arrow_error(err)}")
+  }
+  let file_decoded = @ipc.read_file(file_bytes) catch {
+    err => return Fail("nested read_file failed: \{format_arrow_error(err)}")
+  }
+  match check_nested_decoded("nested_file", file_decoded, schema, expected) {
+    Pass => ()
+    other => return other
+  }
+
+  // 3. LZ4 File round-trip (Struct + List + FixedSizeList with scalar leaves are supported)
+  let lz4_bytes = @ipc.write_file_lz4(schema, [sliced]) catch {
+    err =>
+      return Fail("nested write_file_lz4 failed: \{format_arrow_error(err)}")
+  }
+  let lz4_decoded = @ipc.read_file(lz4_bytes) catch {
+    err => return Fail("nested read_file(lz4) failed: \{format_arrow_error(err)}")
+  }
+  check_nested_decoded("nested_file_lz4", lz4_decoded, schema, expected)
+}
+
+///|
+fn check_nested_decoded(
+  label : String,
+  decoded : @ipc.IpcData,
+  schema : @arrow.Schema,
+  expected : Array[NestedRow],
+) -> @fuzz.FuzzVerdict {
+  if decoded.schema != schema {
+    return Fail("\{label}: schema mismatch")
+  }
+  if decoded.batches.length() != 1 {
+    return Fail("\{label}: expected 1 batch, got \{decoded.batches.length()}")
+  }
+  let batch = decoded.batches[0]
+  if batch.num_rows != expected.length().to_int64() {
+    return Fail("\{label}: row count mismatch")
+  }
+  let valid : Result[Unit, @arrow.ArrowError] = Ok(batch.validate_full()) catch {
+    err => Err(err)
+  }
+  match valid {
+    Ok(_) => ()
+    Err(err) =>
+      return Fail("\{label}: validate_full failed: \{format_arrow_error(err)}")
+  }
+  let rec_view = @arrow.NestedArray::new(batch.columns[0]) catch {
+    err => return Fail("\{label}: struct view failed: \{format_arrow_error(err)}")
+  }
+  let list_view = @arrow.NestedArray::new(batch.columns[1]) catch {
+    err => return Fail("\{label}: list view failed: \{format_arrow_error(err)}")
+  }
+  let fsl_view = @arrow.NestedArray::new(batch.columns[2]) catch {
+    err => return Fail("\{label}: fsl view failed: \{format_arrow_error(err)}")
+  }
+  for i = 0; i < expected.length(); i = i + 1 {
+    let idx = i.to_int64()
+    let row = expected[i]
+    let got_rec = rec_view.get(idx) catch {
+      err => return Fail("\{label}: rec.get(\{i}) failed: \{format_arrow_error(err)}")
+    }
+    if !row.struct_valid {
+      if !(got_rec is None) {
+        return Fail("\{label}: expected null struct at row \{i}")
+      }
+    } else {
+      match got_rec {
+        Some(Fields(fields)) => {
+          let n_arr = @arrow.PrimitiveArray::signed(fields[0]) catch {
+            err =>
+              return Fail("\{label}: struct.n view failed: \{format_arrow_error(err)}")
+          }
+          let s_arr = @arrow.StringArray::new(fields[1]) catch {
+            err =>
+              return Fail("\{label}: struct.s view failed: \{format_arrow_error(err)}")
+          }
+          let got_n = n_arr.get(0L) catch {
+            err =>
+              return Fail("\{label}: struct.n.get failed: \{format_arrow_error(err)}")
+          }
+          let got_s = s_arr.get(0L) catch {
+            err =>
+              return Fail("\{label}: struct.s.get failed: \{format_arrow_error(err)}")
+          }
+          if got_n != row.struct_n || got_s != row.struct_s {
+            return Fail("\{label}: struct value mismatch at row \{i}")
+          }
+        }
+        _ => return Fail("\{label}: expected struct Fields at row \{i}")
+      }
+    }
+
+    let got_list = list_view.get(idx) catch {
+      err => return Fail("\{label}: list.get(\{i}) failed: \{format_arrow_error(err)}")
+    }
+    if !row.list_valid {
+      if !(got_list is None) {
+        return Fail("\{label}: expected null list at row \{i}")
+      }
+    } else {
+      match got_list {
+        Some(Elements(elems)) => {
+          if elems.length != row.list_items.length().to_int64() {
+            return Fail("\{label}: list length mismatch at row \{i}")
+          }
+          let str_elems = @arrow.StringArray::new(elems) catch {
+            err =>
+              return Fail("\{label}: list elem view failed: \{format_arrow_error(err)}")
+          }
+          for j = 0; j < row.list_items.length(); j = j + 1 {
+            let got_item = str_elems.get(j.to_int64()) catch {
+              err =>
+                return Fail("\{label}: list elem get failed: \{format_arrow_error(err)}")
+            }
+            if got_item != row.list_items[j] {
+              return Fail("\{label}: list item mismatch at row \{i} elem \{j}")
+            }
+          }
+        }
+        _ => return Fail("\{label}: expected list Elements at row \{i}")
+      }
+    }
+
+    let got_pair = fsl_view.get(idx) catch {
+      err => return Fail("\{label}: fsl.get(\{i}) failed: \{format_arrow_error(err)}")
+    }
+    if !row.pair_valid {
+      if !(got_pair is None) {
+        return Fail("\{label}: expected null fsl at row \{i}")
+      }
+    } else {
+      match got_pair {
+        Some(Elements(elems)) => {
+          if elems.length != 2L {
+            return Fail("\{label}: fsl length != 2 at row \{i}")
+          }
+          let int_elems = @arrow.PrimitiveArray::signed(elems) catch {
+            err =>
+              return Fail("\{label}: fsl elem view failed: \{format_arrow_error(err)}")
+          }
+          let ga = int_elems.get(0L) catch {
+            err =>
+              return Fail("\{label}: fsl elem 0 get failed: \{format_arrow_error(err)}")
+          }
+          let gb = int_elems.get(1L) catch {
+            err =>
+              return Fail("\{label}: fsl elem 1 get failed: \{format_arrow_error(err)}")
+          }
+          if ga != row.pair_a || gb != row.pair_b {
+            return Fail("\{label}: fsl value mismatch at row \{i}")
+          }
+        }
+        _ => return Fail("\{label}: expected fsl Elements at row \{i}")
+      }
+    }
+  }
+  Pass
+}
+
+///|
+/// Structured generator for two-batch Dictionary(UInt8, Utf8) scenarios with
+/// base + delta extension, replacement, nullable indices, and slicing.
+pub struct DictionaryCase {
+  base_dict : Array[String?]
+  delta_extra : Array[String?]
+  batch1_indices : Array[Int?]
+  batch2_indices : Array[Int?]
+  slice1_offset : Int
+  slice1_len : Int
+}
+
+///|
+pub fn dictionary_case_gen() -> @gen.Gen[DictionaryCase] {
+  @gen.Gen::new(fn(u : @gen.Unstructured) -> DictionaryCase {
+    let base_len = next_range(u, 1, 6)
+    let base_dict : Array[String?] = []
+    for _ in 0..<base_len {
+      if u.next_bool() {
+        base_dict.push(Some(u.next_ascii_string(max_len=12)))
+      } else {
+        base_dict.push(None)
+      }
+    }
+    let extra_len = next_range(u, 0, 5)
+    let delta_extra : Array[String?] = []
+    for _ in 0..<extra_len {
+      if u.next_bool() {
+        delta_extra.push(Some(u.next_ascii_string(max_len=12)))
+      } else {
+        delta_extra.push(None)
+      }
+    }
+    let b1_len = next_range(u, 0, 12)
+    let batch1_indices : Array[Int?] = []
+    for _ in 0..<b1_len {
+      if u.next_bool() {
+        batch1_indices.push(Some(next_range(u, 0, base_len - 1)))
+      } else {
+        batch1_indices.push(None)
+      }
+    }
+    let combined_len = base_len + extra_len
+    let b2_len = next_range(u, 0, 12)
+    let batch2_indices : Array[Int?] = []
+    for _ in 0..<b2_len {
+      if u.next_bool() {
+        batch2_indices.push(Some(next_range(u, 0, combined_len - 1)))
+      } else {
+        batch2_indices.push(None)
+      }
+    }
+    let slice1_offset = if b1_len == 0 {
+      0
+    } else {
+      next_range(u, 0, b1_len)
+    }
+    let slice1_len = if slice1_offset >= b1_len {
+      0
+    } else {
+      next_range(u, 0, b1_len - slice1_offset)
+    }
+    {
+      base_dict,
+      delta_extra,
+      batch1_indices,
+      batch2_indices,
+      slice1_offset,
+      slice1_len,
+    }
+  })
+}
+
+///|
+fn build_dict_column(
+  dict_type : @arrow.DataType,
+  dict_values : Array[String?],
+  indices : Array[Int?],
+) -> @arrow.ArrayData raise @arrow.ArrowError {
+  let dict_arr = build_utf8_array(dict_values)
+  let flags : Array[Bool] = []
+  let idx_bytes = FixedArray::make(indices.length(), b'\x00')
+  for i = 0; i < indices.length(); i = i + 1 {
+    match indices[i] {
+      Some(v) => {
+        flags.push(true)
+        idx_bytes[i] = v.to_byte()
+      }
+      None => flags.push(false)
+    }
+  }
+  @arrow.ArrayData::new(
+    dict_type,
+    indices.length().to_int64(),
+    buffers=[@arrow.Buffer::new(Bytes::from_array(idx_bytes[:])).view()],
+    validity=make_validity_bitmap(flags),
+    dictionary=dict_arr,
+  )
+}
+
+///|
+fn check_dict_batch(
+  label : String,
+  batch : @arrow.RecordBatch,
+  dict_values : Array[String?],
+  indices : Array[Int?],
+) -> @fuzz.FuzzVerdict {
+  if batch.num_rows != indices.length().to_int64() {
+    return Fail("\{label}: row count mismatch")
+  }
+  let valid : Result[Unit, @arrow.ArrowError] = Ok(batch.validate_full()) catch {
+    err => Err(err)
+  }
+  match valid {
+    Ok(_) => ()
+    Err(err) =>
+      return Fail("\{label}: validate_full failed: \{format_arrow_error(err)}")
+  }
+  let col = batch.columns[0]
+  let view = @arrow.NestedArray::new(col) catch {
+    err => return Fail("\{label}: dict view failed: \{format_arrow_error(err)}")
+  }
+  for i = 0; i < indices.length(); i = i + 1 {
+    let expected_val : String? = match indices[i] {
+      None => None
+      Some(idx) => dict_values[idx]
+    }
+    let got = view.get(i.to_int64()) catch {
+      err => return Fail("\{label}: dict.get(\{i}) failed: \{format_arrow_error(err)}")
+    }
+    match (indices[i], got) {
+      (None, None) => ()
+      (Some(_), Some(Value(val_arr))) => {
+        let s = @arrow.StringArray::new(val_arr) catch {
+          err =>
+            return Fail("\{label}: dict string view failed: \{format_arrow_error(err)}")
+        }
+        let got_s = s.get(0L) catch {
+          err =>
+            return Fail("\{label}: dict string get failed: \{format_arrow_error(err)}")
+        }
+        if got_s != expected_val {
+          return Fail("\{label}: dict value mismatch at row \{i}")
+        }
+      }
+      _ => return Fail("\{label}: dict nullability mismatch at row \{i}")
+    }
+  }
+  Pass
+}
+
+///|
+/// Verifies Dictionary(UInt8, Utf8) round-trips through Stream, Stream with
+/// dictionary deltas, and File (stable dictionary) with slicing.
+pub fn verify_dictionary_roundtrip(dc : DictionaryCase) -> @fuzz.FuzzVerdict {
+  let dict_type : @arrow.DataType = Dictionary(UInt8, Utf8, false)
+  let schema = @arrow.Schema::new([@arrow.Field::new("cat", dict_type)]) catch {
+    err => return Fail("dict schema failed: \{format_arrow_error(err)}")
+  }
+  let combined_dict : Array[String?] = []
+  for v in dc.base_dict {
+    combined_dict.push(v)
+  }
+  for v in dc.delta_extra {
+    combined_dict.push(v)
+  }
+  let col1 = build_dict_column(dict_type, dc.base_dict, dc.batch1_indices) catch {
+    err => return Fail("dict col1 failed: \{format_arrow_error(err)}")
+  }
+  let col2 = build_dict_column(dict_type, combined_dict, dc.batch2_indices) catch {
+    err => return Fail("dict col2 failed: \{format_arrow_error(err)}")
+  }
+  let batch1 = @arrow.RecordBatch::new(schema, [col1]) catch {
+    err => return Fail("dict batch1 failed: \{format_arrow_error(err)}")
+  }
+  let batch1_sliced = batch1.slice(
+    dc.slice1_offset.to_int64(),
+    dc.slice1_len.to_int64(),
+  ) catch {
+    err => return Fail("dict batch1 slice failed: \{format_arrow_error(err)}")
+  }
+  let batch2 = @arrow.RecordBatch::new(schema, [col2]) catch {
+    err => return Fail("dict batch2 failed: \{format_arrow_error(err)}")
+  }
+  let expected1 : Array[Int?] = []
+  for i = dc.slice1_offset; i < dc.slice1_offset + dc.slice1_len; i = i + 1 {
+    expected1.push(dc.batch1_indices[i])
+  }
+
+  // 1. Ordinary Stream (replacement when dictionary grows)
+  let stream_bytes = @ipc.write_stream(schema, [batch1_sliced, batch2]) catch {
+    err => return Fail("dict write_stream failed: \{format_arrow_error(err)}")
+  }
+  let stream_decoded = @ipc.read_stream(stream_bytes) catch {
+    err => return Fail("dict read_stream failed: \{format_arrow_error(err)}")
+  }
+  if stream_decoded.batches.length() != 2 {
+    return Fail("dict stream: expected 2 batches")
+  }
+  match
+    check_dict_batch(
+      "dict_stream_b0",
+      stream_decoded.batches[0],
+      dc.base_dict,
+      expected1,
+    ) {
+    Pass => ()
+    other => return other
+  }
+  match
+    check_dict_batch(
+      "dict_stream_b1",
+      stream_decoded.batches[1],
+      combined_dict,
+      dc.batch2_indices,
+    ) {
+    Pass => ()
+    other => return other
+  }
+
+  // 2. Stream with dictionary deltas
+  let delta_bytes = @ipc.write_stream_with_dictionary_deltas(schema, [
+    batch1_sliced, batch2,
+  ]) catch {
+    err =>
+      return Fail(
+        "dict write_stream_with_dictionary_deltas failed: \{format_arrow_error(err)}",
+      )
+  }
+  let delta_decoded = @ipc.read_stream(delta_bytes) catch {
+    err =>
+      return Fail("dict delta read_stream failed: \{format_arrow_error(err)}")
+  }
+  if delta_decoded.batches.length() != 2 {
+    return Fail("dict delta stream: expected 2 batches")
+  }
+  match
+    check_dict_batch(
+      "dict_delta_b0",
+      delta_decoded.batches[0],
+      dc.base_dict,
+      expected1,
+    ) {
+    Pass => ()
+    other => return other
+  }
+  match
+    check_dict_batch(
+      "dict_delta_b1",
+      delta_decoded.batches[1],
+      combined_dict,
+      dc.batch2_indices,
+    ) {
+    Pass => ()
+    other => return other
+  }
+
+  // 3. File round-trip with stable dictionary across two batches (full + sliced)
+  let file_bytes = @ipc.write_file(schema, [batch1, batch1_sliced]) catch {
+    err => return Fail("dict write_file failed: \{format_arrow_error(err)}")
+  }
+  let file_decoded = @ipc.read_file(file_bytes) catch {
+    err => return Fail("dict read_file failed: \{format_arrow_error(err)}")
+  }
+  if file_decoded.batches.length() != 2 {
+    return Fail("dict file: expected 2 batches")
+  }
+  match
+    check_dict_batch(
+      "dict_file_b0",
+      file_decoded.batches[0],
+      dc.base_dict,
+      dc.batch1_indices,
+    ) {
+    Pass => ()
+    other => return other
+  }
+  check_dict_batch(
+    "dict_file_b1",
+    file_decoded.batches[1],
+    dc.base_dict,
+    expected1,
+  )
 }

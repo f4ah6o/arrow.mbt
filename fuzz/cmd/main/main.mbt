@@ -68,6 +68,36 @@ fn main {
     all_ok = false
   }
 
+  let nested_report = @fuzz.fuzz_typed(
+    @arrow_fuzz.nested_case_gen(),
+    @arrow_fuzz.verify_nested_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261218UL,
+      max_iterations=500,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=128,
+    ),
+  )
+  if !report_campaign("ipc_nested_roundtrip", nested_report) {
+    all_ok = false
+  }
+
+  let dict_report = @fuzz.fuzz_typed(
+    @arrow_fuzz.dictionary_case_gen(),
+    @arrow_fuzz.verify_dictionary_roundtrip,
+    config=@fuzz.FuzzConfig::new(
+      seed=20261219UL,
+      max_iterations=500,
+      max_input_len=1024,
+      max_mutations_per_step=3,
+      shrink_budget=128,
+    ),
+  )
+  if !report_campaign("ipc_dictionary_roundtrip", dict_report) {
+    all_ok = false
+  }
+
   if !all_ok {
     abort("moon-fuzz campaign found a failure")
   }
